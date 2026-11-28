@@ -177,21 +177,12 @@ function authorized(req, token) {
   const b = Buffer.from('Bearer ' + token, 'utf8');
   return a.length === b.length && crypto.timingSafeEqual(a,b);
 }
-function formParamsAllowed(params) {
-  const entries=[...params];
-  return entries.length<=60 && entries.every(([k,v])=>/^[a-zA-Z0-9_.:\[\]-]{1,100}$/.test(k) && v.length<=2000 && !/[\x00-\x1f\x7f]/.test(v) && !/^(?:url|redirect|callback|target|proxy|host|password|token|authorization)$/i.test(k));
-}
 function validatedUrl(raw) {
   if (typeof raw !== 'string' || raw.length > 3000 || /[\r\n\\]/.test(raw)) return null;
   let u; try { u = new URL(raw); } catch { return null; }
   if (u.protocol !== 'https:' || u.username || u.password || u.port || u.hash) return null;
   const p = u.pathname;
-  if (u.hostname === 'www.vks.bg') {
-    if (p === '/search.html' && !u.search) return u;
-    if (p === '/spisak-aktove.jsp' && formParamsAllowed(u.searchParams)) return u;
-    if (['/pregled-akt.jsp','/pregled-akt'].includes(p) && u.searchParams.size === 2 && ['ot-delo','ot-spisak'].includes(u.searchParams.get('type')) && /^[0-9a-f]{32}$/i.test(u.searchParams.get('id') || '')) return u;
-    return null;
-  }
+  if (u.hostname === 'www.vks.bg') return p === '/search.html' && !u.search ? u : null;
   if (u.hostname === 'www.constcourt.bg') {
     if (p === '/bg/search-acts' && !u.search) return u;
     if (/^\/bg\/(?:act-\d+|case-\d+|dl-[a-f0-9]+)$/i.test(p) && !u.search) return u;
@@ -228,9 +219,9 @@ function body(req) {
     req.on('error', reject); req.on('aborted', () => reject(new Error('REQUEST_ABORTED')));
   });
 }
-function requestOfficial(u, accept, method, payload) {
+function requestOfficial(u, accept) {
   return new Promise((resolve,reject) => {
-    const req = https.request({protocol:'https:',hostname:u.hostname,port:443,path:u.pathname+u.search,method,headers:{'User-Agent':'BHGY-BG-public-source-relay/1.0',Accept:accept,'Accept-Encoding':'identity',...(method==='POST'?{'Content-Type':'application/x-www-form-urlencoded','Content-Length':Buffer.byteLength(payload)}:{})},timeout:TIMEOUT}, response => {
+    const req = https.request({protocol:'https:',hostname:u.hostname,port:443,path:u.pathname+u.search,method:'GET',headers:{'User-Agent':'BHGY-BG-public-source-relay/1.0',Accept:accept,'Accept-Encoding':'identity'},timeout:TIMEOUT}, response => {
       const chunks=[]; let size=0;
       response.on('data', c => {size+=c.length; if(size>MAX_RESPONSE) req.destroy(Object.assign(new Error('SOURCE_TOO_LARGE'),{code:'SOURCE_TOO_LARGE'})); else chunks.push(c);});
       response.on('end', () => resolve({status:response.statusCode,headers:response.headers,body:Buffer.concat(chunks)}));
@@ -240,7 +231,7 @@ function requestOfficial(u, accept, method, payload) {
     const timer=setTimeout(()=>req.destroy(Object.assign(new Error('SOURCE_TIMEOUT'),{code:'SOURCE_TIMEOUT'})),TIMEOUT);
     req.on('close',()=>clearTimeout(timer));
     req.on('timeout',()=>req.destroy(Object.assign(new Error('SOURCE_TIMEOUT'),{code:'SOURCE_TIMEOUT'})));
-    req.on('error',reject); req.end(method==='POST'?payload:undefined);
+    req.on('error',reject); req.end();
   });
 }
 async function bgRelay(req,res) {
@@ -249,17 +240,13 @@ async function bgRelay(req,res) {
   if(Buffer.byteLength(token,'utf8')<32) return send(res,503,{error:'relay not configured'});
   if(!authorized(req,token)) return send(res,401,{error:'unauthorized'});
   let input; try {input=JSON.parse(await body(req));} catch(e){return send(res,400,{error:e.message==='REQUEST_TOO_LARGE'?'request too large':'invalid request JSON'});}
-  if(!input || typeof input!=='object') return send(res,400,{error:'invalid request'});
-  const method=String(input.method || 'GET').toUpperCase();
-  const payload=input.payload;
-  if(!['GET','POST'].includes(method) || (method==='GET' && payload)) return send(res,400,{error:'invalid source method'});
+  if(!input || typeof input!=='object' || String(input.method || 'GET').toUpperCase()!=='GET' || input.payload) return send(res,400,{error:'only GET source requests allowed'});
   const u=validatedUrl(input.url);
   if(!u) return send(res,400,{error:'source URL not allowed'});
-  if(method==='POST' && !(u.hostname==='www.vks.bg' && u.pathname==='/spisak-aktove.jsp' && !u.search && typeof payload==='string' && payload.length<=8000 && payload.length>0 && formParamsAllowed(new URLSearchParams(payload)))) return send(res,400,{error:'form submission not allowed'});
   const rawAccept=String((input.headers||{}).Accept || '*/*');
   const accept=/^[\w\s,;.*\/+=-]{1,150}$/.test(rawAccept) && !/[\r\n]/.test(rawAccept)?rawAccept:'*/*';
   try {
-    const upstream=await requestOfficial(u,accept,method,payload);
+    const upstream=await requestOfficial(u,accept);
     if(res.destroyed) return;
     const h={'Content-Type':upstream.headers['content-type']||'application/octet-stream','Cache-Control':'no-store','X-BG-Proxy':'bg-courts-v1','X-BG-Upstream-Status':String(upstream.status)};
     if(upstream.headers['content-encoding']) h['Content-Encoding']=upstream.headers['content-encoding'];
@@ -271,8 +258,61 @@ async function bgRelay(req,res) {
 return bgRelay;
 
 })();
+// Belgium: one explicit, fixed public-document retrieval test; no challenge replay,
+// user-agent impersonation, redirect following, repeated fetching or arbitrary URL relay.
+// This does not establish permission for automated crawling or ongoing Justel access.
+const beTestUrl='https://www.ejustice.just.fgov.be/eli/wet/2024/02/27/2024A01600/justel';
+let beTestPromise=null;
+function beTestClassify(status, headers, raw) {
+  const contentType=String(headers['content-type']||'');
+  const encoding=String(headers['content-encoding']||'identity');
+  const html=raw.toString('latin1');
+  const evidence={upstream_status:status,content_type:contentType,bytes:raw.length,
+    sha256:crypto.createHash('sha256').update(raw).digest('hex'),retry:false,redirect_followed:false};
+  const challenge=/testing whether you are a human visitor|what code is in the image|prevent automated spam submission|\/TSPD\/|tspd_101/i.test(html);
+  if(challenge||status===403||status===429||status===401)return {...evidence,status:'access_restricted_stop',document_received:false};
+  if(status>=300&&status<400)return {...evidence,status:'redirect_not_followed',document_received:false};
+  if(status!==200||!/^text\/html\b/i.test(contentType)||encoding.toLowerCase()!=='identity')return {...evidence,status:'unexpected_response',document_received:false};
+  const container=/\bid\s*=\s*["']?list-title-3\b/i.test(html);
+  const marker=/<a\b[^>]*\bname\s*=\s*["']Art\.6\.5["'][^>]*>/i.exec(html);
+  if(!container||!marker)return {...evidence,status:'unclassified_html',document_received:false,document_container_present:container,article_marker_present:!!marker};
+  // Keep original bytes for exact downstream decoding; no HTML is executed or served as HTML.
+  return {...evidence,status:'document_received',document_received:true,document_container_present:container,
+    article_marker_present:true,source_url:beTestUrl,marker:'Art.6.5',source_document_base64:raw.toString('base64'),exact_text_verified:false};
+}
+function beTestFetchOnce() {
+  if(beTestPromise)return beTestPromise;
+  beTestPromise=(async()=>{
+    const started_at=new Date().toISOString();
+    const meta={test:'BE_JUSTEL_SINGLE_DOCUMENT_V1',source_url:beTestUrl,region:process.env.RENDER_REGION||'not reported',started_at,automated_access_authorized:false};
+    try {
+      const r=await new Promise((resolve,reject)=>{
+        const req=https.get(beTestUrl,{headers:{'User-Agent':'BHGY-single-document-test/1.0','Accept':'text/html','Accept-Encoding':'identity'},timeout:12000},res=>{
+          let size=0;const chunks=[];
+          res.on('data',chunk=>{size+=chunk.length;if(size>2*1024*1024){req.destroy(new Error('SOURCE_TOO_LARGE'));return;}chunks.push(chunk);});
+          res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,raw:Buffer.concat(chunks)}));
+          res.on('aborted',()=>reject(new Error('SOURCE_ABORTED')));res.on('error',reject);
+        });
+        const timer=setTimeout(()=>req.destroy(new Error('SOURCE_TIMEOUT')),12000);
+        req.on('close',()=>clearTimeout(timer));req.on('error',reject);
+        req.on('timeout',()=>req.destroy(new Error('SOURCE_TIMEOUT')));
+      });
+      return {...meta,...beTestClassify(r.status,r.headers,r.raw)};
+    } catch(e){return {...meta,status:'connection_error',reason:String(e.code||e.message||'NETWORK_ERROR').slice(0,100),document_received:false};}
+  })();
+  return beTestPromise;
+}
+async function beTestRoute(req,res){
+  if(req.method!=='GET')return json(res,405,{error:'method not allowed'});
+  const result=await beTestFetchOnce();
+  // Public test URL shows only evidence. Authenticated callers can retrieve successful raw document bytes.
+  const {source_document_base64,...publicResult}=result;
+  return json(res,200,tokenMatches(req)?result:publicResult);
+}
+
 const server=http.createServer((req,res)=>{
-  if(req.url==='/api/bg-courts' || (req.method==='GET' && req.url.split('?')[0]==='/api/bg-courts')) {void bgCourtsRelay(req,res);return;}
+  if(req.url==='/belgium') {void beTestRoute(req,res);return;}
+  if(req.url==='/api/bg-courts') {void bgCourtsRelay(req,res);return;}
   if(req.url==='/api/nssr') {void relay(req,res);return;}
   if(req.url==='/health')return json(res,200,{status:'ok',relay_configured:Boolean(TOKEN && Buffer.byteLength(TOKEN,'utf8')>=32)});
   if(req.url==='/bremen')return json(res,200,{
