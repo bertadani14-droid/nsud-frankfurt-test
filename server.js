@@ -258,60 +258,133 @@ async function bgRelay(req,res) {
 return bgRelay;
 
 })();
-// Belgium: one explicit, fixed public-document retrieval test; no challenge replay,
-// user-agent impersonation, redirect following, repeated fetching or arbitrary URL relay.
-// This does not establish permission for automated crawling or ongoing Justel access.
-const beTestUrl='https://www.ejustice.just.fgov.be/eli/wet/2024/02/27/2024A01600/justel';
-let beTestPromise=null;
-function beTestClassify(status, headers, raw) {
-  const contentType=String(headers['content-type']||'');
-  const encoding=String(headers['content-encoding']||'identity');
-  const html=raw.toString('latin1');
-  const evidence={upstream_status:status,content_type:contentType,bytes:raw.length,
-    sha256:crypto.createHash('sha256').update(raw).digest('hex'),retry:false,redirect_followed:false};
-  const challenge=/testing whether you are a human visitor|what code is in the image|prevent automated spam submission|\/TSPD\/|tspd_101/i.test(html);
-  if(challenge||status===403||status===429||status===401)return {...evidence,status:'access_restricted_stop',document_received:false};
-  if(status>=300&&status<400)return {...evidence,status:'redirect_not_followed',document_received:false};
-  if(status!==200||!/^text\/html\b/i.test(contentType)||encoding.toLowerCase()!=='identity')return {...evidence,status:'unexpected_response',document_received:false};
-  const container=/\bid\s*=\s*["']?list-title-3\b/i.test(html);
-  const marker=/<a\b[^>]*\bname\s*=\s*["']Art\.6\.5["'][^>]*>/i.exec(html);
-  if(!container||!marker)return {...evidence,status:'unclassified_html',document_received:false,document_container_present:container,article_marker_present:!!marker};
-  // Keep original bytes for exact downstream decoding; no HTML is executed or served as HTML.
-  return {...evidence,status:'document_received',document_received:true,document_container_present:container,
-    article_marker_present:true,source_url:beTestUrl,marker:'Art.6.5',source_document_base64:raw.toString('base64'),exact_text_verified:false};
+// Netherlands — additive transport only. The existing SK/BG/HB code is unchanged.
+// Open Data is the official machine interface. The separate browser-search API
+// is disabled unless its automated use from this server has been authorized.
+const NL_WEB_AUTHORIZED = process.env.NL_WEB_SEARCH_AUTHORIZED === 'true';
+const NL_RELAY_BUILD = 'nl-courts-v1.0.0';
+const NL_DATA_HOST = 'data.rechtspraak.nl';
+const NL_WEB_HOST = 'uitspraken.rechtspraak.nl';
+const NL_ECLI = /^ECLI:NL:[A-Z0-9]+:\d{4}:[A-Z0-9.]+$/i;
+const nlReport = {build:NL_RELAY_BUILD,region:report.region,status:'running',
+  started_at:new Date().toISOString(),completed_at:null,web_search_authorized:NL_WEB_AUTHORIZED,
+  note:'Startup probes only; reading this report never contacts the sources.',results:[]};
+let nlBusy=false, nlLastStart=0, nlWebBlocked=false;
+function nlValidateTarget(raw, method, payload) {
+  if(typeof raw!=='string'||raw.length>3000||/[\r\n\\]/.test(raw))return null;
+  let u;try{u=new URL(raw);}catch{return null;}
+  if(u.protocol!=='https:'||u.username||u.password||u.port||u.hash)return null;
+  if(u.hostname===NL_DATA_HOST && method==='GET' && !payload){
+    const p=u.searchParams;
+    if(u.pathname==='/uitspraken/content'){
+      if([...p.keys()].some(k=>!['id','return'].includes(k))||p.getAll('id').length!==1||!NL_ECLI.test(p.get('id'))||p.getAll('return').length>1||(p.has('return')&&p.get('return')!=='META'))return null;
+      return {url:u,kind:'xml_document'};
+    }
+    if(u.pathname==='/uitspraken/zoeken'){
+      const keys=['creator','type','date','subject','modified','return','replaces','max','from','sort'];
+      if([...p.keys()].some(k=>!keys.includes(k)))return null;
+      for(const k of ['return','max','from','sort'])if(p.getAll(k).length>1)return null;
+      if(p.has('return')&&p.get('return')!=='DOC')return null;
+      if(p.has('sort')&&!['ASC','DESC'].includes(p.get('sort')))return null;
+      if(p.has('max')&&(!/^\d+$/.test(p.get('max'))||Number(p.get('max'))<1||Number(p.get('max'))>1000))return null;
+      if(p.has('from')&&(!/^\d+$/.test(p.get('from'))||Number(p.get('from'))<1||!Number.isSafeInteger(Number(p.get('from')))))return null;
+      if(p.getAll('date').length>2||p.getAll('modified').length>2)return null;
+      return {url:u,kind:'xml_index'};
+    }
+  }
+  if(u.hostname===NL_WEB_HOST&&u.pathname==='/api/zoek'&&!u.search&&method==='POST'){
+    let v;try{v=JSON.parse(payload);}catch{return null;}
+    if(!v||typeof v!=='object'||Array.isArray(v))return null;
+    const keys=['StartRow','PageSize','ShouldReturnHighlights','ShouldCountFacets','SortOrder','SearchTerms','Contentsoorten','Rechtsgebieden','Instanties','DatumPublicatie','DatumUitspraak','Advanced','CorrelationId','Proceduresoorten'];
+    if(Object.keys(v).some(k=>!keys.includes(k))||!Number.isInteger(v.StartRow)||v.StartRow<0||v.StartRow>1000000||!Number.isInteger(v.PageSize)||v.PageSize<1||v.PageSize>50)return null;
+    if(!['Relevance','UitspraakDatumAsc','UitspraakDatumDesc'].includes(v.SortOrder))return null;
+    if(!Array.isArray(v.SearchTerms)||v.SearchTerms.length>8||v.SearchTerms.some(x=>!x||typeof x.Term!=='string'||!x.Term.trim()||x.Term.length>500||x.Field!=='AlleVelden'||Object.keys(x).some(k=>!['Term','Field'].includes(k))))return null;
+    for(const k of ['Contentsoorten','Rechtsgebieden','Instanties','Proceduresoorten']){
+      if(!Array.isArray(v[k])||v[k].length>100||v[k].some(x=>!x||typeof x.Identifier!=='string'||x.Identifier.length>500||![1,2,3,4].includes(x.NodeType)||![1,2,3].includes(x.level)||Object.keys(x).some(y=>!['NodeType','Identifier','level'].includes(y))))return null;
+    }
+    for(const k of ['DatumPublicatie','DatumUitspraak'])if(!Array.isArray(v[k])||v[k].length)return null;
+    if(!v.Advanced||v.Advanced.PublicatieStatus!=='AlleenGepubliceerd'||Object.keys(v.Advanced).length!==1)return null;
+    if(typeof v.ShouldReturnHighlights!=='boolean'||typeof v.ShouldCountFacets!=='boolean'||! /^[a-f0-9]{32}$/i.test(v.CorrelationId||''))return null;
+    return {url:u,kind:'web_search'};
+  }
+  return null;
 }
-function beTestFetchOnce() {
-  if(beTestPromise)return beTestPromise;
-  beTestPromise=(async()=>{
-    const started_at=new Date().toISOString();
-    const meta={test:'BE_JUSTEL_SINGLE_DOCUMENT_V1',source_url:beTestUrl,region:process.env.RENDER_REGION||'not reported',started_at,automated_access_authorized:false};
-    try {
-      const r=await new Promise((resolve,reject)=>{
-        const req=https.get(beTestUrl,{headers:{'User-Agent':'BHGY-single-document-test/1.0','Accept':'text/html','Accept-Encoding':'identity'},timeout:12000},res=>{
-          let size=0;const chunks=[];
-          res.on('data',chunk=>{size+=chunk.length;if(size>2*1024*1024){req.destroy(new Error('SOURCE_TOO_LARGE'));return;}chunks.push(chunk);});
-          res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,raw:Buffer.concat(chunks)}));
-          res.on('aborted',()=>reject(new Error('SOURCE_ABORTED')));res.on('error',reject);
-        });
-        const timer=setTimeout(()=>req.destroy(new Error('SOURCE_TIMEOUT')),12000);
-        req.on('close',()=>clearTimeout(timer));req.on('error',reject);
-        req.on('timeout',()=>req.destroy(new Error('SOURCE_TIMEOUT')));
-      });
-      return {...meta,...beTestClassify(r.status,r.headers,r.raw)};
-    } catch(e){return {...meta,status:'connection_error',reason:String(e.code||e.message||'NETWORK_ERROR').slice(0,100),document_received:false};}
-  })();
-  return beTestPromise;
+function nlRequest(target, method, payload){
+  return new Promise((resolve,reject)=>{
+    const u=target.url,headers={'User-Agent':'BHGY-NL-official-source-relay/1.0',Accept:target.kind==='web_search'?'application/json':'application/xml,text/xml','Accept-Encoding':'identity'};
+    if(method==='POST'){headers['Content-Type']='application/json';headers['Content-Length']=Buffer.byteLength(payload,'utf8');}
+    const r=https.request({protocol:'https:',hostname:u.hostname,port:443,path:u.pathname+u.search,method,headers},response=>{
+      const chunks=[];let size=0;
+      response.on('data',c=>{size+=c.length;if(size>MAX_SOURCE_BYTES){r.destroy(new Error('SOURCE_TOO_LARGE'));return;}chunks.push(c);});
+      response.on('end',()=>resolve({status:response.statusCode,headers:response.headers,body:Buffer.concat(chunks)}));
+      response.on('aborted',()=>reject(new Error('SOURCE_ABORTED')));
+      response.on('error',reject);
+    });
+    const timer=setTimeout(()=>r.destroy(new Error('SOURCE_TIMEOUT')),22000);
+    r.on('close',()=>clearTimeout(timer));r.on('error',reject);
+    if(method==='POST')r.write(payload);r.end();
+  });
 }
-async function beTestRoute(req,res){
-  if(req.method!=='GET')return json(res,405,{error:'method not allowed'});
-  const result=await beTestFetchOnce();
-  // Public test URL shows only evidence. Authenticated callers can retrieve successful raw document bytes.
-  const {source_document_base64,...publicResult}=result;
-  return json(res,200,tokenMatches(req)?result:publicResult);
+async function nlFetchLimited(target,method,payload){
+  if(target.kind==='web_search'&&(!NL_WEB_AUTHORIZED||nlWebBlocked))throw Object.assign(new Error('WEB_SEARCH_NOT_AUTHORIZED_OR_BLOCKED'),{status:403});
+  if(nlBusy||Date.now()-nlLastStart<1000)throw Object.assign(new Error('NL_RATE_LIMIT'),{status:429});
+  nlBusy=true;nlLastStart=Date.now();
+  try{
+    const x=await nlRequest(target,method,payload);
+    if(target.kind==='web_search'&&[401,403,429].includes(x.status))nlWebBlocked=true;
+    if([301,302,303,307,308].includes(x.status))throw Object.assign(new Error('SOURCE_REDIRECT_NOT_FOLLOWED'),{status:502,upstream_status:x.status});
+    return x;
+  }finally{nlBusy=false;}
 }
-
+async function nlCourtsRelay(req,res){
+  if(req.method!=='POST')return json(res,405,{error:'method not allowed'});
+  if(!TOKEN||Buffer.byteLength(TOKEN,'utf8')<32)return json(res,503,{error:'relay not configured'});
+  if(!tokenMatches(req))return json(res,401,{error:'unauthorized'});
+  let input;try{input=JSON.parse(await receiveBody(req));}catch{return json(res,400,{error:'invalid request JSON'});}
+  if(!input||typeof input!=='object'||Array.isArray(input))return json(res,400,{error:'invalid request object'});
+  const method=String(input.method||'GET').toUpperCase();
+  const payload=input.payload==null?'':typeof input.payload==='string'?input.payload:JSON.stringify(input.payload);
+  if(Buffer.byteLength(payload,'utf8')>8000)return json(res,400,{error:'POST content too large'});
+  const target=nlValidateTarget(input.url,method,payload);
+  if(!target)return json(res,400,{error:'source URL, method or parameters not allowed'});
+  try{
+    const x=await nlFetchLimited(target,method,payload);
+    if(res.destroyed)return;
+    const h={'Content-Type':x.headers['content-type']||'application/octet-stream','Cache-Control':'no-store','X-NL-Proxy':NL_RELAY_BUILD,'X-NL-Upstream-Status':String(x.status),'X-NL-Source-Kind':target.kind};
+    if(x.headers['content-encoding'])h['Content-Encoding']=x.headers['content-encoding'];
+    if(x.headers['retry-after'])h['Retry-After']=x.headers['retry-after'];
+    res.writeHead(x.status,h);res.end(x.body);
+  }catch(e){if(e.status===429&&!res.headersSent)res.setHeader('Retry-After','1');return json(res,e.status||502,{error:e.message,upstream_status:e.upstream_status||null,web_search_blocked:nlWebBlocked});}
+}
+async function nlStartupProbes(){
+  const tests=[
+    ['NL_OPEN_DATA_INDEX','https://data.rechtspraak.nl/uitspraken/zoeken?return=DOC&max=1','GET',''],
+    ['NL_OPEN_DATA_DOCUMENT','https://data.rechtspraak.nl/uitspraken/content?id=ECLI:NL:RVS:2014:1423','GET','']
+  ];
+  if(NL_WEB_AUTHORIZED){
+    const payload={StartRow:0,PageSize:1,ShouldReturnHighlights:true,ShouldCountFacets:true,SortOrder:'Relevance',SearchTerms:[{Term:'tekortkoming in de nakoming',Field:'AlleVelden'}],Contentsoorten:[],Rechtsgebieden:[],Instanties:[],DatumPublicatie:[],DatumUitspraak:[],Advanced:{PublicatieStatus:'AlleenGepubliceerd'},CorrelationId:crypto.randomBytes(16).toString('hex'),Proceduresoorten:[]};
+    tests.push(['NL_WEB_SEARCH','https://uitspraken.rechtspraak.nl/api/zoek','POST',JSON.stringify(payload)]);
+  }
+  for(const [label,url,method,payload] of tests){
+    await new Promise(r=>setTimeout(r,1100));
+    const started=Date.now();
+    try{
+      const target=nlValidateTarget(url,method,payload);if(!target)throw new Error('PROBE_VALIDATION_FAILED');
+      const x=await nlFetchLimited(target,method,payload),t=x.body.toString('utf8');
+      let shape=false,entry_count=null,full_text_present=null;
+      if(x.status===200&&target.kind==='xml_index'){shape=/<(?:[\w-]+:)?feed\b/.test(t);entry_count=(t.match(/<(?:[\w-]+:)?entry(?:\s|>)/g)||[]).length;}
+      if(x.status===200&&target.kind==='xml_document'){shape=/<open-rechtspraak\b/.test(t)&&/<dcterms:identifier>\s*ECLI:NL:RVS:2014:1423\s*<\/dcterms:identifier>/.test(t);full_text_present=/<(?:uitspraak|conclusie)\b/.test(t)&&/<para(?:\s|>)/.test(t);}
+      if(x.status===200&&target.kind==='web_search'){try{const j=JSON.parse(t);shape=Array.isArray(j.Results)&&Number.isFinite(j.ResultCount);entry_count=shape?j.ResultCount:null;}catch{}}
+      nlReport.results.push({label,url,method,http_status:x.status,content_type:x.headers['content-type']||null,bytes:x.body.length,response_shape_observed:shape,entry_count,full_text_present,elapsed_ms:Date.now()-started});
+    }catch(e){nlReport.results.push({label,url,method,error:String(e.message||e),http_status:e.upstream_status||null,elapsed_ms:Date.now()-started});}
+  }
+  if(!NL_WEB_AUTHORIZED)nlReport.results.push({label:'NL_WEB_SEARCH',status:'not_tested',reason:'Provider authorization for automated browser API use not established. Official Open Data is independent.'});
+  nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
+}
 const server=http.createServer((req,res)=>{
-  if(req.url==='/belgium') {void beTestRoute(req,res);return;}
+  // New routes only; legacy routing remains byte-for-byte below.
+  if(req.url==='/api/nl-courts') {void nlCourtsRelay(req,res);return;}
+  if(req.url==='/netherlands')return json(res,200,{...nlReport,web_search_blocked:nlWebBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   if(req.url==='/api/bg-courts') {void bgCourtsRelay(req,res);return;}
   if(req.url==='/api/nssr') {void relay(req,res);return;}
   if(req.url==='/health')return json(res,200,{status:'ok',relay_configured:Boolean(TOKEN && Buffer.byteLength(TOKEN,'utf8')>=32)});
@@ -325,6 +398,7 @@ const server=http.createServer((req,res)=>{
   return json(res,404,{error:'not found'});
 });
 server.listen(PORT,'0.0.0.0',async()=>{
+  void nlStartupProbes().catch(e=>{nlReport.status='error';nlReport.completed_at=new Date().toISOString();nlReport.error=String(e.message||e);});
   report.dns=await resolveDns();
   report.bremen_dns=await resolveBremenDns();
   for(const [label,url] of targets) report.results.push(await probe(label,url));
