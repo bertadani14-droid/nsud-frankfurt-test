@@ -382,7 +382,7 @@ async function nlStartupProbes(){
   nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
 }
 // Croatia — additive public-source transport. No alternate IP rotation or access-control bypass.
-const HR_RELAY_BUILD='hr-courts-v1.0.0';
+const HR_RELAY_BUILD='hr-courts-v1.0.1';
 const HR_COURT_IP_CONFIRMED=process.env.HR_COURTS_SINGLE_IP_CONFIRMED==='true';
 const HR_AB_ENABLED=process.env.HR_AB_RELAY_ENABLED==='true';
 const hrReport={build:HR_RELAY_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
@@ -494,8 +494,8 @@ async function hrCourtsRelay(req,res){
 }
 async function hrStartupProbes(){
   const tests=[
-    ['HR_COURT_SEARCH','https://odluke.sudovi.hr/Document/DisplayList?q=povreda%20ugovora&page=1','court','search'],
-    ['HR_COURT_DOCUMENT','https://odluke.sudovi.hr/Document/View?id=58576242-32aa-4103-a5fc-d12a853afc9c','court','document'],
+    ['HR_COURT_SEARCH','https://odluke.sudovi.hr/Document/DisplayList?q=povreda%20ugovora','court','search'],
+    ['HR_COURT_DOCUMENT','https://odluke.sudovi.hr/Document/View?id=08c285a4-10ea-4515-86ef-7a9913caa2bd','court','document'],
     ['HR_AB_FORM','https://sljeme.usud.hr/usud/praksaw.nsf/fSearchNew.xsp','ab','form'],
     ['HR_AB_DOCUMENT','https://sljeme.usud.hr/usud/praksaw.nsf/fOdluka.xsp?action=openDocument&documentId=C12570D30061CE54C1258E8F00370EA7','ab','document']
   ];
@@ -514,7 +514,7 @@ async function hrStartupProbes(){
 
 const server=http.createServer((req,res)=>{
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
-  if(req.url==='/croatia')return json(res,200,{...hrReport,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
+  if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   // New routes only; legacy routing remains byte-for-byte below.
   if(req.url==='/api/nl-courts') {void nlCourtsRelay(req,res);return;}
   if(req.url==='/netherlands')return json(res,200,{...nlReport,web_search_blocked:nlWebBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
