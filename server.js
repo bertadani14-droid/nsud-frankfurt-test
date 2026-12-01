@@ -381,7 +381,140 @@ async function nlStartupProbes(){
   if(!NL_WEB_AUTHORIZED)nlReport.results.push({label:'NL_WEB_SEARCH',status:'not_tested',reason:'Provider authorization for automated browser API use not established. Official Open Data is independent.'});
   nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
 }
+// Croatia — additive public-source transport. No alternate IP rotation or access-control bypass.
+const HR_RELAY_BUILD='hr-courts-v1.0.0';
+const HR_COURT_IP_CONFIRMED=process.env.HR_COURTS_SINGLE_IP_CONFIRMED==='true';
+const HR_AB_ENABLED=process.env.HR_AB_RELAY_ENABLED==='true';
+const hrReport={build:HR_RELAY_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
+  court_single_ip_confirmed:HR_COURT_IP_CONFIRMED,constitutional_relay_enabled:HR_AB_ENABLED,
+  note:'Startup probes only. The IP flag records operator confirmation, not technical IP verification. No requests are issued to a disabled source.',results:[]};
+const hrBlocked={court:false,ab:false};
+const hrStates={court:{busy:false,last:0},ab:{busy:false,last:0}};
+const hrUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const hrUnid=/^[a-f0-9]{32}$/i;
+function hrValidateTarget(raw,method,payload){
+  if(typeof raw!=='string'||raw.length>5000||/[\r\n\\]/.test(raw))return null;
+  let u;try{u=new URL(raw);}catch{return null;}
+  if(u.protocol!=='https:'||u.port||u.username||u.password||u.hash)return null;
+  const p=u.pathname,q=u.searchParams,keys=[...q.keys()];
+  const single=keys.every(k=>q.getAll(k).length===1);
+  if(!single)return null;
+  if(u.hostname==='odluke.sudovi.hr'&&method==='GET'&&!payload){
+    if(p==='/Document/DisplayList'){
+      if(!keys.length||keys.some(k=>!['q','pb','ecli','ct','sk','np','ev','zk','vu','os','zs','ts','us','prm','ostalo','vo','vp','pp','sg','dd_from','dd_to','fd_from','fd_to','sort','page'].includes(k)))return null;
+      if(q.has('page')&&(!/^\d+$/.test(q.get('page'))||+q.get('page')<1||+q.get('page')>10000))return null;
+      return {url:u,kind:'court',type:'search'};
+    }
+    if((p==='/Document/View'||p==='/Document/DownloadPDF')&&keys.length===1&&hrUuid.test(q.get('id')||''))return {url:u,kind:'court',type:p.endsWith('PDF')?'pdf':'document'};
+    if(p==='/Document/FilterData'&&keys.length===2&&q.has('text')&&['court_registry','eurovoc','nomenklatura_prava','stvarno_kazalo','zakonsko_kazalo'].includes(q.get('type')))return {url:u,kind:'court',type:'filter'};
+    if(p==='/Document/AdvancedSearch'&&!u.search)return {url:u,kind:'court',type:'form'};
+  }
+  if(u.hostname==='sljeme.usud.hr'){
+    const base='/usud/praksaw.nsf/',lower=p.toLowerCase();
+    if(method==='GET'&&!payload){
+      if([base+'fsearchnew.xsp',base+'vsearchresults.xsp'].includes(lower)&&!u.search)return {url:u,kind:'ab',type:'form'};
+      if(lower===base+'fodluka.xsp'&&keys.length===2&&q.get('action')==='openDocument'&&hrUnid.test(q.get('documentId')||''))return {url:u,kind:'ab',type:'document'};
+      if(/^\/usud\/praksaw\.nsf\/[a-f0-9]{32}\/(?:%24|\$)file\/[a-z0-9_% .()\-]+\.(?:pdf|docx)$/i.test(p)&&!u.search)return {url:u,kind:'ab',type:'attachment'};
+    }
+    if(method==='POST'&&[base+'fsearchnew.xsp',base+'vsearchresults.xsp'].includes(lower)&&keys.length===1&&q.has('$$ajaxid')){
+      const f=new URLSearchParams(payload),event=f.get('$$xspsubmitid')||'',view=f.get('$$viewid')||'';
+      if(!view||view==='[REDACTED]'||view.length>1500||[...f.keys()].some(k=>!/^\$\$[a-zA-Z0-9]+$|^view:[a-zA-Z0-9_:]+$/.test(k)))return null;
+      if(lower.endsWith('fsearchnew.xsp')&&(q.get('$$ajaxid')!=='@none'||event!=='view:_id1:_id2:callbackContent:_id210'))return null;
+      if(lower.endsWith('vsearchresults.xsp')&&(q.get('$$ajaxid')!=='view:_id1:_id2:callbackContent'||event!=='view:_id1:_id2:callbackContent:pager1__NextImage'))return null;
+      return {url:u,kind:'ab',type:'form_post'};
+    }
+  }
+  return null;
+}
+function hrHeaders(target,method,input,payload){
+  const h={'User-Agent':'BHGY-HR-official-source-relay/1.0',Accept:'application/json, text/html, application/pdf, */*','Accept-Encoding':'identity'};
+  const src=input&&input.headers||{};
+  if(target.kind==='ab'){
+    const cookie=String(src.Cookie||src.cookie||'');
+    if(cookie){const pairs=cookie.split(/;\s*/);if(pairs.some(x=>! /^(?:SessionID|HASH_SessionID)=[A-Za-z0-9_+./=%-]{1,2048}$/.test(x)))throw Object.assign(new Error('INVALID_ANONYMOUS_SESSION_COOKIE'),{status:400});h.Cookie=pairs.join('; ');}
+    const referer=String(src.Referer||src.referer||'');
+    if(/^https:\/\/sljeme\.usud\.hr\/usud\/praksaw\.nsf\/(?:fSearchNew|vSearchResults)\.xsp$/i.test(referer))h.Referer=referer;
+    if(src['X-Requested-With']==='XMLHttpRequest')h['X-Requested-With']='XMLHttpRequest';
+    if(method==='POST'){h['Content-Type']='application/x-www-form-urlencoded; charset=UTF-8';h['Content-Length']=Buffer.byteLength(payload,'utf8');}
+  }
+  return h;
+}
+function hrFetchRaw(target,method,headers,payload){
+  const u=target.url;
+  return new Promise((resolve,reject)=>{
+    const req=https.request({hostname:u.hostname,port:443,path:u.pathname+u.search,method,headers},res=>{
+      const chunks=[];let size=0;
+      res.on('data',c=>{size+=c.length;if(size>MAX_SOURCE_BYTES){req.destroy(new Error('SOURCE_TOO_LARGE'));return;}chunks.push(c);});
+      res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));
+      res.on('error',reject);res.on('aborted',()=>reject(new Error('SOURCE_ABORTED')));
+    });
+    const timer=setTimeout(()=>req.destroy(new Error('SOURCE_TIMEOUT')),22000);
+    req.on('close',()=>clearTimeout(timer));req.on('error',reject);
+    if(method==='POST')req.write(payload);req.end();
+  });
+}
+async function hrFetchLimited(target,method,input,payload){
+  if(target.kind==='court'&&!HR_COURT_IP_CONFIRMED)throw Object.assign(new Error('HR_SINGLE_EGRESS_IP_NOT_CONFIRMED'),{status:503});
+  if(target.kind==='ab'&&!HR_AB_ENABLED)throw Object.assign(new Error('HR_AB_RELAY_NOT_ENABLED'),{status:503});
+  if(hrBlocked[target.kind])throw Object.assign(new Error('HR_SOURCE_BLOCKED_REVIEW_REQUIRED'),{status:403});
+  const state=hrStates[target.kind];
+  if(state.busy)throw Object.assign(new Error('HR_RELAY_BUSY'),{status:429});
+  state.busy=true;
+  try{
+    const wait=Math.max(0,1000-(Date.now()-state.last));if(wait)await new Promise(r=>setTimeout(r,wait));
+    const h=hrHeaders(target,method,input,payload);state.last=Date.now();
+    const x=await hrFetchRaw(target,method,h,payload);
+    if([401,403,429].includes(x.status))hrBlocked[target.kind]=true;
+    return x;
+  }finally{state.busy=false;}
+}
+async function hrCourtsRelay(req,res){
+  if(req.method!=='POST')return json(res,405,{error:'method not allowed'});
+  if(!TOKEN||Buffer.byteLength(TOKEN,'utf8')<32)return json(res,503,{error:'relay not configured'});
+  if(!tokenMatches(req))return json(res,401,{error:'unauthorized'});
+  let input;try{input=JSON.parse(await receiveBody(req));}catch{return json(res,400,{error:'invalid request JSON'});}
+  if(!input||typeof input!=='object'||Array.isArray(input))return json(res,400,{error:'invalid request object'});
+  const method=String(input.method||'GET').toUpperCase(),payload=input.payload==null?'':String(input.payload);
+  if(Buffer.byteLength(payload,'utf8')>9000)return json(res,400,{error:'POST content too large'});
+  const target=hrValidateTarget(input.url,method,payload);
+  if(!target)return json(res,400,{error:'source URL, method or parameters not allowed'});
+  try{
+    const x=await hrFetchLimited(target,method,input,payload);if(res.destroyed)return;
+    const h={'Content-Type':x.headers['content-type']||'application/octet-stream','Cache-Control':'no-store','X-HR-Proxy':HR_RELAY_BUILD,'X-HR-Upstream-Status':String(x.status)};
+    if(x.headers['content-encoding'])h['Content-Encoding']=x.headers['content-encoding'];
+    if(x.headers['retry-after'])h['Retry-After']=x.headers['retry-after'];
+    if(x.headers.location&&/^[\x20-\x7e]{1,2000}$/.test(x.headers.location))h['X-HR-Upstream-Location']=x.headers.location;
+    // Only the two anonymous XPages session cookies, never authenticated cookies or relay credentials.
+    if(target.kind==='ab'&&x.headers['set-cookie']){
+      const cookies=x.headers['set-cookie'].filter(v=>/^(?:SessionID|HASH_SessionID)=/i.test(v));
+      if(cookies.length)h['Set-Cookie']=cookies;
+    }
+    res.writeHead(x.status,h);res.end(x.body);
+  }catch(e){if(e.status===429&&!res.headersSent)res.setHeader('Retry-After','1');return json(res,e.status||502,{error:String(e.message||e),relay:HR_RELAY_BUILD});}
+}
+async function hrStartupProbes(){
+  const tests=[
+    ['HR_COURT_SEARCH','https://odluke.sudovi.hr/Document/DisplayList?q=povreda%20ugovora&page=1','court','search'],
+    ['HR_COURT_DOCUMENT','https://odluke.sudovi.hr/Document/View?id=58576242-32aa-4103-a5fc-d12a853afc9c','court','document'],
+    ['HR_AB_FORM','https://sljeme.usud.hr/usud/praksaw.nsf/fSearchNew.xsp','ab','form'],
+    ['HR_AB_DOCUMENT','https://sljeme.usud.hr/usud/praksaw.nsf/fOdluka.xsp?action=openDocument&documentId=C12570D30061CE54C1258E8F00370EA7','ab','document']
+  ];
+  for(const [label,url,kind,type] of tests){
+    if(kind==='court'&&!HR_COURT_IP_CONFIRMED||kind==='ab'&&!HR_AB_ENABLED||hrBlocked[kind]){hrReport.results.push({label,url,status:'not_tested',reason:hrBlocked[kind]?'Source refused access; operator review required.':kind==='court'?'Single egress IP not confirmed.':'AB relay not enabled.'});continue;}
+    const started=Date.now();
+    try{
+      const t=hrValidateTarget(url,'GET','');if(!t)throw new Error('PROBE_VALIDATION_FAILED');
+      const x=await hrFetchLimited(t,'GET',{},''),body=x.body.toString('utf8');
+      const shape=x.status===200&&(kind==='court'?(type==='search'?/class=["'][^"']*search-results/.test(body):/class=["'][^"']*decision-text/.test(body)&&/class=["'][^"']*metadata/.test(body)):type==='form'?/\$\$viewid/.test(body):/\.(?:pdf|docx)/i.test(body));
+      hrReport.results.push({label,url,http_status:x.status,content_type:x.headers['content-type']||null,bytes:x.body.length,response_shape_observed:shape,elapsed_ms:Date.now()-started});
+    }catch(e){hrReport.results.push({label,url,status:'error',error:String(e.message||e),elapsed_ms:Date.now()-started});}
+  }
+  hrReport.status='completed';hrReport.completed_at=new Date().toISOString();
+}
+
 const server=http.createServer((req,res)=>{
+  if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
+  if(req.url==='/croatia')return json(res,200,{...hrReport,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   // New routes only; legacy routing remains byte-for-byte below.
   if(req.url==='/api/nl-courts') {void nlCourtsRelay(req,res);return;}
   if(req.url==='/netherlands')return json(res,200,{...nlReport,web_search_blocked:nlWebBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
@@ -398,6 +531,7 @@ const server=http.createServer((req,res)=>{
   return json(res,404,{error:'not found'});
 });
 server.listen(PORT,'0.0.0.0',async()=>{
+  void hrStartupProbes().catch(e=>{hrReport.status='error';hrReport.completed_at=new Date().toISOString();hrReport.error=String(e.message||e);});
   void nlStartupProbes().catch(e=>{nlReport.status='error';nlReport.completed_at=new Date().toISOString();nlReport.error=String(e.message||e);});
   report.dns=await resolveDns();
   report.bremen_dns=await resolveBremenDns();
