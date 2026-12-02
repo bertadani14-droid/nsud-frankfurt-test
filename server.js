@@ -382,7 +382,7 @@ async function nlStartupProbes(){
   nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
 }
 // Croatia — additive public-source transport. No alternate IP rotation or access-control bypass.
-const HR_RELAY_BUILD='hr-courts-v1.0.4-single-egress-tls';
+const HR_RELAY_BUILD='hr-courts-v1.0.5-egress-diagnostics';
 // Native XPages tree protocol documented by hm53-byte/croatian-case-law (Apache-2.0).
 const HR_AB_ACCESS_REVIEW_CONFIRMED=process.env.HR_AB_ACCESS_REVIEW_CONFIRMED==='true';
 // Render uses multiple egress ranges. Only a pinned, independently checked proxy may carry HR court traffic.
@@ -398,26 +398,37 @@ function hrProxyConfig(raw,pinnedIp){
   }catch{return null;}
 }
 const HR_COURT_PROXY=hrProxyConfig(process.env.HR_COURT_PROXY_URL,process.env.HR_COURT_PROXY_IP);
-const hrEgress={verified:false,checkedAt:0,status:HR_COURT_PROXY?'pending':'not_configured'};
+const hrEgress={verified:false,checkedAt:0,lastAttempt:0,status:HR_COURT_PROXY?'pending':'not_configured',diagnostic:null};
 function hrProxyAgent(proxy){
   const agent=new https.Agent({keepAlive:false,maxSockets:1});
   agent.createConnection=function(opts,callback){
     const host=opts.hostname||opts.host;
     if(!['odluke.sudovi.hr','api.ipify.org'].includes(host))return callback(new Error('HR_PROXY_TARGET_DENIED'));
-    let done=false, socket=null,secure=null,timer=null;
-    function finish(err,value){if(done)return;done=true;clearTimeout(timer);if(err){if(secure)secure.destroy();else if(socket)socket.destroy();}callback(err,value);}
-    const transport=proxy.protocol==='https:'?https:http;
+    let done=false,socket=null,secure=null,timer=null,stage='proxy_tcp',connect;
+    function fail(code){return Object.assign(new Error(code),{hrStage:stage});}
+    function finish(err,value){if(done)return;done=true;clearTimeout(timer);if(err){if(secure)secure.destroy();else if(socket)socket.destroy();if(connect)connect.destroy();}callback(err,value);}
     const authority=host+':443';
-    const connect=transport.request({host:proxy.host,servername:proxy.tlsName,rejectUnauthorized:true,port:proxy.port,method:'CONNECT',path:authority,agent:false,headers:{Host:authority,'Proxy-Authorization':proxy.auth}},()=>{});
-    timer=setTimeout(()=>{connect.destroy();finish(new Error('HR_PROXY_CONNECT_TIMEOUT'));},12000);
-    connect.on('error',()=>finish(new Error('HR_PROXY_CONNECT_FAILED')));
+    // Use the TLS hostname for authentication; resolve it to exactly the configured IPv4.
+    const pinnedLookup=(name,options,cb)=>{
+      if(name!==proxy.tlsName)return cb(new Error('HR_PROXY_DNS_NAME_MISMATCH'));
+      if(options&&options.all)return cb(null,[{address:proxy.host,family:4}]);
+      cb(null,proxy.host,4);
+    };
+    connect=https.request({hostname:proxy.tlsName,lookup:pinnedLookup,family:4,autoSelectFamily:false,servername:proxy.tlsName,rejectUnauthorized:true,port:proxy.port,method:'CONNECT',path:authority,agent:false,headers:{Host:authority,'Proxy-Authorization':proxy.auth}});
+    timer=setTimeout(()=>finish(fail('HR_PROXY_TIMEOUT_'+stage.toUpperCase())),12000);
+    connect.on('socket',sock=>{
+      sock.once('connect',()=>{stage='proxy_tls';});
+      sock.once('secureConnect',()=>{stage='proxy_connect_response';});
+    });
+    connect.on('error',e=>finish(fail('HR_PROXY_'+(/^[A-Z0-9_]+$/.test(e.code||'')?e.code:'CONNECT_FAILED'))));
+    connect.on('response',res=>{res.resume();finish(fail('HR_PROXY_HTTP_STATUS_'+res.statusCode));});
     connect.on('connect',(res,sock,head)=>{
       socket=sock;if(done){sock.destroy();return;}
-      if(res.statusCode!==200){finish(new Error('HR_PROXY_CONNECT_STATUS_'+res.statusCode));return;}
-      if(head.length)sock.unshift(head);
+      if(res.statusCode!==200){finish(fail('HR_PROXY_CONNECT_STATUS_'+res.statusCode));return;}
+      stage='destination_tls';if(head.length)sock.unshift(head);
       secure=hrTls.connect({socket:sock,servername:host,rejectUnauthorized:true,ALPNProtocols:['http/1.1']});
       secure.once('secureConnect',()=>finish(null,secure));
-      secure.once('error',()=>finish(new Error('HR_PROXY_TLS_FAILED')));
+      secure.once('error',e=>finish(fail('HR_DESTINATION_'+(/^[A-Z0-9_]+$/.test(e.code||'')?e.code:'TLS_FAILED'))));
     });
     connect.end();
   };
@@ -426,20 +437,32 @@ function hrProxyAgent(proxy){
 async function hrVerifyEgress(){
   if(!HR_COURT_PROXY)throw Object.assign(new Error('HR_SINGLE_EGRESS_PROXY_NOT_CONFIGURED'),{status:503});
   if(hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000)return;
-  hrEgress.verified=false;hrEgress.status='checking';
+  if(hrEgress.status==='verification_failed'&&Date.now()-hrEgress.lastAttempt<60000)throw Object.assign(new Error('HR_SINGLE_EGRESS_IP_VERIFICATION_FAILED'),{status:503});
+  hrEgress.verified=false;hrEgress.status='checking';hrEgress.lastAttempt=Date.now();
+  hrEgress.diagnostic={stage:'ip_probe',status:'running',expected_ip:HR_COURT_PROXY.host};
   try{
     const x=await hrFetchRaw({url:new URL('https://api.ipify.org/?format=json'),kind:'court_ip_probe'},'GET',{Accept:'application/json','User-Agent':'BHGY-egress-diagnostic/1.0'},'');
-    if(x.status!==200||x.body.length>1024)throw new Error('check_failed');
-    const ip=JSON.parse(x.body.toString('utf8')).ip;
-    if(ip!==HR_COURT_PROXY.host)throw new Error('ip_mismatch');
+    hrEgress.diagnostic.http_status=x.status;
+    if(x.status!==200||x.body.length>1024)throw new Error('HR_IP_PROBE_HTTP_OR_SIZE_ERROR');
+    let ip;try{ip=JSON.parse(x.body.toString('utf8')).ip;}catch{throw new Error('HR_IP_PROBE_INVALID_JSON');}
+    if(hrNet.isIP(ip)!==4)throw new Error('HR_IP_PROBE_INVALID_IPV4');
+    hrEgress.diagnostic.observed_ip=ip;
+    if(ip!==HR_COURT_PROXY.host)throw new Error('HR_IP_PROBE_MISMATCH');
     hrEgress.verified=true;hrEgress.checkedAt=Date.now();hrEgress.status='verified';
-  }catch{hrEgress.status='verification_failed';throw Object.assign(new Error('HR_SINGLE_EGRESS_IP_VERIFICATION_FAILED'),{status:503});}
+    hrEgress.diagnostic.status='verified';
+  }catch(e){
+    const safe=String(e.message||'');
+    hrEgress.diagnostic.stage=e.hrStage||'ip_probe_response';
+    hrEgress.diagnostic.error=/^(?:HR_[A-Z0-9_]+|SOURCE_TIMEOUT|SOURCE_ABORTED|SOURCE_TOO_LARGE)$/.test(safe)?safe:'HR_IP_PROBE_TRANSPORT_ERROR';
+    hrEgress.diagnostic.status='failed';
+    hrEgress.status='verification_failed';throw Object.assign(new Error('HR_SINGLE_EGRESS_IP_VERIFICATION_FAILED'),{status:503});
+  }
 }
 
 const HR_AB_ENABLED=process.env.HR_AB_RELAY_ENABLED==='true';
 const hrReport={build:HR_RELAY_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
   court_single_ip_confirmed:false,constitutional_relay_enabled:HR_AB_ENABLED,constitutional_access_review_confirmed:HR_AB_ACCESS_REVIEW_CONFIRMED,
-  note:'Court traffic requires a pinned IPv4 proxy with hostname-verified TLS and a matching external IP check. No direct fallback. AB access review remains unchanged.',results:[]};
+  note:'Court traffic requires pinned IPv4, hostname-verified proxy TLS and matching IP probe. Diagnostics expose only stages and sanitized errors. No direct fallback. AB access review remains unchanged.',results:[]};
 const hrBlocked={court:false,ab:false};
 const hrStates={court:{busy:false,last:0},ab:{busy:false,last:0}};
 const hrUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -600,7 +623,7 @@ async function hrStartupProbes(){
 
 const server=http.createServer((req,res)=>{
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
-  if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,court_single_ip_confirmed:hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000,court_proxy_configured:Boolean(HR_COURT_PROXY),court_egress_status:hrEgress.status,court_egress_checked_at:hrEgress.checkedAt?new Date(hrEgress.checkedAt).toISOString():null,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
+  if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,court_single_ip_confirmed:hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000,court_proxy_configured:Boolean(HR_COURT_PROXY),court_egress_status:hrEgress.status,court_egress_diagnostic:hrEgress.diagnostic,court_egress_checked_at:hrEgress.checkedAt?new Date(hrEgress.checkedAt).toISOString():null,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   // New routes only; legacy routing remains byte-for-byte below.
   if(req.url==='/api/nl-courts') {void nlCourtsRelay(req,res);return;}
   if(req.url==='/netherlands')return json(res,200,{...nlReport,web_search_blocked:nlWebBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
