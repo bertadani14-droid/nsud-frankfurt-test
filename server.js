@@ -382,11 +382,13 @@ async function nlStartupProbes(){
   nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
 }
 // Croatia — additive public-source transport. No alternate IP rotation or access-control bypass.
-const HR_RELAY_BUILD='hr-courts-v1.0.1';
+const HR_RELAY_BUILD='hr-courts-v1.0.2';
+// Native XPages tree protocol documented by hm53-byte/croatian-case-law (Apache-2.0).
+const HR_AB_ACCESS_REVIEW_CONFIRMED=process.env.HR_AB_ACCESS_REVIEW_CONFIRMED==='true';
 const HR_COURT_IP_CONFIRMED=process.env.HR_COURTS_SINGLE_IP_CONFIRMED==='true';
 const HR_AB_ENABLED=process.env.HR_AB_RELAY_ENABLED==='true';
 const hrReport={build:HR_RELAY_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
-  court_single_ip_confirmed:HR_COURT_IP_CONFIRMED,constitutional_relay_enabled:HR_AB_ENABLED,
+  court_single_ip_confirmed:HR_COURT_IP_CONFIRMED,constitutional_relay_enabled:HR_AB_ENABLED,constitutional_access_review_confirmed:HR_AB_ACCESS_REVIEW_CONFIRMED,
   note:'Startup probes only. The IP flag records operator confirmation, not technical IP verification. No requests are issued to a disabled source.',results:[]};
 const hrBlocked={court:false,ab:false};
 const hrStates={court:{busy:false,last:0},ab:{busy:false,last:0}};
@@ -412,9 +414,17 @@ function hrValidateTarget(raw,method,payload){
   if(u.hostname==='sljeme.usud.hr'){
     const base='/usud/praksaw.nsf/',lower=p.toLowerCase();
     if(method==='GET'&&!payload){
-      if([base+'fsearchnew.xsp',base+'vsearchresults.xsp'].includes(lower)&&!u.search)return {url:u,kind:'ab',type:'form'};
+      if([base+'fsearchnew.xsp',base+'vsearchresults.xsp',base+'vsignaturapogodinizap.xsp'].includes(lower)&&!u.search)return {url:u,kind:'ab',type:'form'};
       if(lower===base+'fodluka.xsp'&&keys.length===2&&q.get('action')==='openDocument'&&hrUnid.test(q.get('documentId')||''))return {url:u,kind:'ab',type:'document'};
       if(/^\/usud\/praksaw\.nsf\/[a-f0-9]{32}\/(?:%24|\$)file\/[a-z0-9_% .()\-]+\.(?:pdf|docx)$/i.test(p)&&!u.search)return {url:u,kind:'ab',type:'attachment'};
+    }
+    if(method==='POST'&&lower===base+'vsignaturapogodinizap.xsp'&&keys.length===1&&q.has('$$ajaxid')){
+      const f=new URLSearchParams(payload),a=[...f.keys()],view=f.get('$$viewid')||'',event=f.get('$$xspsubmitid')||'',exec=f.get('$$xspexecid')||'',ajax=q.get('$$ajaxid')||'';
+      const allowedKeys=['$$viewid','$$xspsubmitid','$$xspexecid','$$xspsubmitvalue','$$xspsubmitscroll','view:_id1','view:_id1:_id2:_id3:ebSearchGlobal'];
+      if(a.length!==allowedKeys.length||a.some(k=>!allowedKeys.includes(k)||f.getAll(k).length!==1)||!view||view==='[REDACTED]'||view.length>1500||/[\r\n]/.test(view))return null;
+      const m=/^(view:_id1:_id2:_id3:callbackContent:fctView:_id38:rpView:\d{1,3}:_id45:(?:facetContent:rpCategory:\d{1,3}:_id49:)?)(_id46|_id50)$/.exec(event);
+      if(!m||(m[1].includes('facetContent')?m[2]!=='_id50':m[2]!=='_id46')||exec!==m[1]+'divCategoryContainer'||ajax!==m[1]+'divContent'||f.get('$$xspsubmitscroll')!=='0|0'||f.get('$$xspsubmitvalue')!==''||f.get('view:_id1')!=='view:_id1'||f.get('view:_id1:_id2:_id3:ebSearchGlobal')!=='')return null;
+      return {url:u,kind:'ab',type:'tree_post'};
     }
     if(method==='POST'&&[base+'fsearchnew.xsp',base+'vsearchresults.xsp'].includes(lower)&&keys.length===1&&q.has('$$ajaxid')){
       const f=new URLSearchParams(payload),event=f.get('$$xspsubmitid')||'',view=f.get('$$viewid')||'';
@@ -433,11 +443,28 @@ function hrHeaders(target,method,input,payload){
     const cookie=String(src.Cookie||src.cookie||'');
     if(cookie){const pairs=cookie.split(/;\s*/);if(pairs.some(x=>! /^(?:SessionID|HASH_SessionID)=[A-Za-z0-9_+./=%-]{1,2048}$/.test(x)))throw Object.assign(new Error('INVALID_ANONYMOUS_SESSION_COOKIE'),{status:400});h.Cookie=pairs.join('; ');}
     const referer=String(src.Referer||src.referer||'');
-    if(/^https:\/\/sljeme\.usud\.hr\/usud\/praksaw\.nsf\/(?:fSearchNew|vSearchResults)\.xsp$/i.test(referer))h.Referer=referer;
+    if(/^https:\/\/sljeme\.usud\.hr\/usud\/praksaw\.nsf\/(?:fSearchNew|vSearchResults|vSignaturaPoGodiniZap)\.xsp$/i.test(referer))h.Referer=referer;
     if(src['X-Requested-With']==='XMLHttpRequest')h['X-Requested-With']='XMLHttpRequest';
     if(method==='POST'){h['Content-Type']='application/x-www-form-urlencoded; charset=UTF-8';h['Content-Length']=Buffer.byteLength(payload,'utf8');}
   }
   return h;
+}
+function hrMultipart(payload,boundary){
+  return [...new URLSearchParams(payload)].map(([k,v])=>'--'+boundary+'\r\nContent-Disposition: form-data; name="'+k+'"\r\n\r\n'+v+'\r\n').join('')+'--'+boundary+'--\r\n';
+}
+// Optional text-layer extraction from bytes already retrieved with authorization. No additional HTTP request, no OCR.
+function hrPdfText(bytes){
+  return new Promise(resolve=>{
+    const {spawn}=require('node:child_process');let child;
+    try{child=spawn('pdftotext',['-enc','UTF-8','-','-'],{stdio:['pipe','pipe','ignore'],shell:false});}catch{return resolve(null);}
+    let chunks=[],size=0,done=false,timer;
+    function finish(v){if(done)return;done=true;clearTimeout(timer);resolve(v);}
+    timer=setTimeout(()=>{child.kill();finish(null);},8000);
+    child.on('error',()=>finish(null));child.stdin.on('error',()=>{});
+    child.stdout.on('data',b=>{size+=b.length;if(size>2*1024*1024){child.kill();finish(null);}else chunks.push(b);});
+    child.on('close',code=>{const t=Buffer.concat(chunks).toString('utf8').replace(/\f/g,'\n').trim();finish(code===0&&t?t:null);});
+    child.stdin.end(bytes);
+  });
 }
 function hrFetchRaw(target,method,headers,payload){
   const u=target.url;
@@ -456,14 +483,17 @@ function hrFetchRaw(target,method,headers,payload){
 async function hrFetchLimited(target,method,input,payload){
   if(target.kind==='court'&&!HR_COURT_IP_CONFIRMED)throw Object.assign(new Error('HR_SINGLE_EGRESS_IP_NOT_CONFIRMED'),{status:503});
   if(target.kind==='ab'&&!HR_AB_ENABLED)throw Object.assign(new Error('HR_AB_RELAY_NOT_ENABLED'),{status:503});
+  if(target.kind==='ab'&&!HR_AB_ACCESS_REVIEW_CONFIRMED)throw Object.assign(new Error('HR_AB_ACCESS_REVIEW_REQUIRED'),{status:503});
   if(hrBlocked[target.kind])throw Object.assign(new Error('HR_SOURCE_BLOCKED_REVIEW_REQUIRED'),{status:403});
   const state=hrStates[target.kind];
   if(state.busy)throw Object.assign(new Error('HR_RELAY_BUSY'),{status:429});
   state.busy=true;
   try{
-    const wait=Math.max(0,1000-(Date.now()-state.last));if(wait)await new Promise(r=>setTimeout(r,wait));
-    const h=hrHeaders(target,method,input,payload);state.last=Date.now();
-    const x=await hrFetchRaw(target,method,h,payload);
+    const wait=Math.max(0,1500-(Date.now()-state.last));if(wait)await new Promise(r=>setTimeout(r,wait));
+    const h=hrHeaders(target,method,input,payload);let wire=payload;
+    if(target.type==='tree_post'){const boundary='BHGY'+crypto.randomBytes(18).toString('hex');wire=hrMultipart(payload,boundary);h['Content-Type']='multipart/form-data; boundary='+boundary;h['Content-Length']=Buffer.byteLength(wire,'utf8');}
+    state.last=Date.now();
+    const x=await hrFetchRaw(target,method,h,wire);
     if([401,403,429].includes(x.status))hrBlocked[target.kind]=true;
     return x;
   }finally{state.busy=false;}
@@ -489,6 +519,7 @@ async function hrCourtsRelay(req,res){
       const cookies=x.headers['set-cookie'].filter(v=>/^(?:SessionID|HASH_SessionID)=/i.test(v));
       if(cookies.length)h['Set-Cookie']=cookies;
     }
+    if(input.extract_pdf_text===true&&target.kind==='ab'&&target.type==='attachment'&&x.status===200&&x.body.subarray(0,5).toString('ascii')==='%PDF-'&&!x.headers['content-encoding']){const t=await hrPdfText(x.body);if(t){h['Content-Type']='text/plain; charset=utf-8';h['X-HR-PDF-Text']='pdftotext';h['X-HR-PDF-Source-Bytes']=String(x.body.length);res.writeHead(200,h);res.end(t);return;}h['X-HR-PDF-Warning']='Text-layer extraction unavailable; original PDF returned';}
     res.writeHead(x.status,h);res.end(x.body);
   }catch(e){if(e.status===429&&!res.headersSent)res.setHeader('Retry-After','1');return json(res,e.status||502,{error:String(e.message||e),relay:HR_RELAY_BUILD});}
 }
@@ -497,15 +528,16 @@ async function hrStartupProbes(){
     ['HR_COURT_SEARCH','https://odluke.sudovi.hr/Document/DisplayList?q=povreda%20ugovora','court','search'],
     ['HR_COURT_DOCUMENT','https://odluke.sudovi.hr/Document/View?id=08c285a4-10ea-4515-86ef-7a9913caa2bd','court','document'],
     ['HR_AB_FORM','https://sljeme.usud.hr/usud/praksaw.nsf/fSearchNew.xsp','ab','form'],
+    ['HR_AB_TREE','https://sljeme.usud.hr/usud/praksaw.nsf/vSignaturaPoGodiniZap.xsp','ab','tree'],
     ['HR_AB_DOCUMENT','https://sljeme.usud.hr/usud/praksaw.nsf/fOdluka.xsp?action=openDocument&documentId=C12570D30061CE54C1258E8F00370EA7','ab','document']
   ];
   for(const [label,url,kind,type] of tests){
-    if(kind==='court'&&!HR_COURT_IP_CONFIRMED||kind==='ab'&&!HR_AB_ENABLED||hrBlocked[kind]){hrReport.results.push({label,url,status:'not_tested',reason:hrBlocked[kind]?'Source refused access; operator review required.':kind==='court'?'Single egress IP not confirmed.':'AB relay not enabled.'});continue;}
+    if(kind==='court'&&!HR_COURT_IP_CONFIRMED||kind==='ab'&&(!HR_AB_ENABLED||!HR_AB_ACCESS_REVIEW_CONFIRMED)||hrBlocked[kind]){hrReport.results.push({label,url,status:'not_tested',reason:hrBlocked[kind]?'Source refused access; operator review required.':kind==='court'?'Single egress IP not confirmed.':!HR_AB_ENABLED?'AB relay not enabled.':'AB access review after HTTP 403 not confirmed.'});continue;}
     const started=Date.now();
     try{
       const t=hrValidateTarget(url,'GET','');if(!t)throw new Error('PROBE_VALIDATION_FAILED');
       const x=await hrFetchLimited(t,'GET',{},''),body=x.body.toString('utf8');
-      const shape=x.status===200&&(kind==='court'?(type==='search'?/class=["'][^"']*search-results/.test(body):/class=["'][^"']*decision-text/.test(body)&&/class=["'][^"']*metadata/.test(body)):type==='form'?/\$\$viewid/.test(body):/\.(?:pdf|docx)/i.test(body));
+      const shape=x.status===200&&(kind==='court'?(type==='search'?/class=["'][^"']*search-results/.test(body):/class=["'][^"']*decision-text/.test(body)&&/class=["'][^"']*metadata/.test(body)):type==='form'?/\$\$viewid/.test(body):type==='tree'?/\$\$viewid/.test(body)&&/lblNazivKategorije/.test(body):/\.(?:pdf|docx)/i.test(body));
       hrReport.results.push({label,url,http_status:x.status,content_type:x.headers['content-type']||null,bytes:x.body.length,response_shape_observed:shape,elapsed_ms:Date.now()-started});
     }catch(e){hrReport.results.push({label,url,status:'error',error:String(e.message||e),elapsed_ms:Date.now()-started});}
   }
