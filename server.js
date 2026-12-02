@@ -382,22 +382,22 @@ async function nlStartupProbes(){
   nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
 }
 // Croatia — additive public-source transport. No alternate IP rotation or access-control bypass.
-const HR_RELAY_BUILD='hr-courts-v1.0.3-single-egress';
+const HR_RELAY_BUILD='hr-courts-v1.0.4-single-egress-tls';
 // Native XPages tree protocol documented by hm53-byte/croatian-case-law (Apache-2.0).
 const HR_AB_ACCESS_REVIEW_CONFIRMED=process.env.HR_AB_ACCESS_REVIEW_CONFIRMED==='true';
 // Render uses multiple egress ranges. Only a pinned, independently checked proxy may carry HR court traffic.
 const hrNet=require('node:net'),hrTls=require('node:tls');
-function hrProxyConfig(raw){
-  if(!raw)return null;
+function hrProxyConfig(raw,pinnedIp){
+  if(!raw||!pinnedIp)return null;
   try{
-    const u=new URL(raw);
-    if(!['http:','https:'].includes(u.protocol)||hrNet.isIP(u.hostname)!==4||!u.username||!u.password||u.pathname!=='/'||u.search||u.hash)return null;
-    const oct=u.hostname.split('.').map(Number);
+    const u=new URL(raw),ip=String(pinnedIp).trim();
+    if(u.protocol!=='https:'||!/^[-a-z0-9]+\.usefixie\.com$/i.test(u.hostname)||hrNet.isIP(ip)!==4||!u.username||!u.password||u.pathname!=='/'||u.search||u.hash||u.port&&u.port!=='443')return null;
+    const oct=ip.split('.').map(Number);
     if(oct[0]===0||oct[0]===10||oct[0]===127||oct[0]>=224||oct[0]===169&&oct[1]===254||oct[0]===172&&oct[1]>=16&&oct[1]<=31||oct[0]===192&&oct[1]===168||oct[0]===100&&oct[1]>=64&&oct[1]<=127)return null;
-    return {protocol:u.protocol,host:u.hostname,port:Number(u.port||(u.protocol==='https:'?443:80)),auth:'Basic '+Buffer.from(decodeURIComponent(u.username)+':'+decodeURIComponent(u.password),'utf8').toString('base64')};
+    return {protocol:'https:',host:ip,tlsName:u.hostname,port:443,auth:'Basic '+Buffer.from(decodeURIComponent(u.username)+':'+decodeURIComponent(u.password),'utf8').toString('base64')};
   }catch{return null;}
 }
-const HR_COURT_PROXY=hrProxyConfig(process.env.HR_COURT_PROXY_URL);
+const HR_COURT_PROXY=hrProxyConfig(process.env.HR_COURT_PROXY_URL,process.env.HR_COURT_PROXY_IP);
 const hrEgress={verified:false,checkedAt:0,status:HR_COURT_PROXY?'pending':'not_configured'};
 function hrProxyAgent(proxy){
   const agent=new https.Agent({keepAlive:false,maxSockets:1});
@@ -408,7 +408,7 @@ function hrProxyAgent(proxy){
     function finish(err,value){if(done)return;done=true;clearTimeout(timer);if(err){if(secure)secure.destroy();else if(socket)socket.destroy();}callback(err,value);}
     const transport=proxy.protocol==='https:'?https:http;
     const authority=host+':443';
-    const connect=transport.request({host:proxy.host,port:proxy.port,method:'CONNECT',path:authority,agent:false,headers:{Host:authority,'Proxy-Authorization':proxy.auth}},()=>{});
+    const connect=transport.request({host:proxy.host,servername:proxy.tlsName,rejectUnauthorized:true,port:proxy.port,method:'CONNECT',path:authority,agent:false,headers:{Host:authority,'Proxy-Authorization':proxy.auth}},()=>{});
     timer=setTimeout(()=>{connect.destroy();finish(new Error('HR_PROXY_CONNECT_TIMEOUT'));},12000);
     connect.on('error',()=>finish(new Error('HR_PROXY_CONNECT_FAILED')));
     connect.on('connect',(res,sock,head)=>{
@@ -439,7 +439,7 @@ async function hrVerifyEgress(){
 const HR_AB_ENABLED=process.env.HR_AB_RELAY_ENABLED==='true';
 const hrReport={build:HR_RELAY_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
   court_single_ip_confirmed:false,constitutional_relay_enabled:HR_AB_ENABLED,constitutional_access_review_confirmed:HR_AB_ACCESS_REVIEW_CONFIRMED,
-  note:'Court traffic requires a pinned IPv4 proxy and a matching external IP check. No direct fallback. AB access review remains unchanged.',results:[]};
+  note:'Court traffic requires a pinned IPv4 proxy with hostname-verified TLS and a matching external IP check. No direct fallback. AB access review remains unchanged.',results:[]};
 const hrBlocked={court:false,ab:false};
 const hrStates={court:{busy:false,last:0},ab:{busy:false,last:0}};
 const hrUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
