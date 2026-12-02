@@ -382,7 +382,7 @@ async function nlStartupProbes(){
   nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
 }
 // Croatia — additive public-source transport. No alternate IP rotation or access-control bypass.
-const HR_RELAY_BUILD='hr-courts-v1.0.5-egress-diagnostics';
+const HR_RELAY_BUILD='hr-courts-v1.0.6-proxy-transport';
 // Native XPages tree protocol documented by hm53-byte/croatian-case-law (Apache-2.0).
 const HR_AB_ACCESS_REVIEW_CONFIRMED=process.env.HR_AB_ACCESS_REVIEW_CONFIRMED==='true';
 // Render uses multiple egress ranges. Only a pinned, independently checked proxy may carry HR court traffic.
@@ -391,10 +391,11 @@ function hrProxyConfig(raw,pinnedIp){
   if(!raw||!pinnedIp)return null;
   try{
     const u=new URL(raw),ip=String(pinnedIp).trim();
-    if(u.protocol!=='https:'||!/^[-a-z0-9]+\.usefixie\.com$/i.test(u.hostname)||hrNet.isIP(ip)!==4||!u.username||!u.password||u.pathname!=='/'||u.search||u.hash||u.port&&u.port!=='443')return null;
+    const tlsProxy=u.protocol==='https:',plainProxy=u.protocol==='http:';
+    if((!tlsProxy&&!plainProxy)||!/^[-a-z0-9]+\.usefixie\.com$/i.test(u.hostname)||hrNet.isIP(ip)!==4||!u.username||!u.password||u.pathname!=='/'||u.search||u.hash||(u.port&&u.port!==(tlsProxy?'443':'80')))return null;
     const oct=ip.split('.').map(Number);
     if(oct[0]===0||oct[0]===10||oct[0]===127||oct[0]>=224||oct[0]===169&&oct[1]===254||oct[0]===172&&oct[1]>=16&&oct[1]<=31||oct[0]===192&&oct[1]===168||oct[0]===100&&oct[1]>=64&&oct[1]<=127)return null;
-    return {protocol:'https:',host:ip,tlsName:u.hostname,port:443,auth:'Basic '+Buffer.from(decodeURIComponent(u.username)+':'+decodeURIComponent(u.password),'utf8').toString('base64')};
+    return {protocol:u.protocol,host:ip,tlsName:u.hostname,port:tlsProxy?443:80,auth:'Basic '+Buffer.from(decodeURIComponent(u.username)+':'+decodeURIComponent(u.password),'utf8').toString('base64')};
   }catch{return null;}
 }
 const HR_COURT_PROXY=hrProxyConfig(process.env.HR_COURT_PROXY_URL,process.env.HR_COURT_PROXY_IP);
@@ -414,10 +415,12 @@ function hrProxyAgent(proxy){
       if(options&&options.all)return cb(null,[{address:proxy.host,family:4}]);
       cb(null,proxy.host,4);
     };
-    connect=https.request({hostname:proxy.tlsName,lookup:pinnedLookup,family:4,autoSelectFamily:false,servername:proxy.tlsName,rejectUnauthorized:true,port:proxy.port,method:'CONNECT',path:authority,agent:false,headers:{Host:authority,'Proxy-Authorization':proxy.auth}});
+    const encryptedProxy=proxy.protocol==='https:';
+    const transport=encryptedProxy?https:http;
+    connect=transport.request({hostname:proxy.tlsName,lookup:pinnedLookup,family:4,autoSelectFamily:false,...(encryptedProxy?{servername:proxy.tlsName,rejectUnauthorized:true}:{}),port:proxy.port,method:'CONNECT',path:authority,agent:false,headers:{Host:authority,'Proxy-Authorization':proxy.auth}});
     timer=setTimeout(()=>finish(fail('HR_PROXY_TIMEOUT_'+stage.toUpperCase())),12000);
     connect.on('socket',sock=>{
-      sock.once('connect',()=>{stage='proxy_tls';});
+      sock.once('connect',()=>{stage=encryptedProxy?'proxy_tls':'proxy_connect_response';});
       sock.once('secureConnect',()=>{stage='proxy_connect_response';});
     });
     connect.on('error',e=>finish(fail('HR_PROXY_'+(/^[A-Z0-9_]+$/.test(e.code||'')?e.code:'CONNECT_FAILED'))));
@@ -462,7 +465,7 @@ async function hrVerifyEgress(){
 const HR_AB_ENABLED=process.env.HR_AB_RELAY_ENABLED==='true';
 const hrReport={build:HR_RELAY_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
   court_single_ip_confirmed:false,constitutional_relay_enabled:HR_AB_ENABLED,constitutional_access_review_confirmed:HR_AB_ACCESS_REVIEW_CONFIRMED,
-  note:'Court traffic requires pinned IPv4, hostname-verified proxy TLS and matching IP probe. Diagnostics expose only stages and sanitized errors. No direct fallback. AB access review remains unchanged.',results:[]};
+  note:'Court traffic requires pinned IPv4 and matching IP probe. HTTPS proxy preserves hostname-verified TLS; explicit HTTP proxy URL selects port 80 (proxy credentials unencrypted, destination TLS verified). No automatic downgrade, rotation or direct fallback. AB unchanged.',results:[]};
 const hrBlocked={court:false,ab:false};
 const hrStates={court:{busy:false,last:0},ab:{busy:false,last:0}};
 const hrUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -600,7 +603,18 @@ async function hrCourtsRelay(req,res){
     res.writeHead(x.status,h);res.end(x.body);
   }catch(e){if(e.status===429&&!res.headersSent)res.setHeader('Retry-After','1');return json(res,e.status||502,{error:String(e.message||e),relay:HR_RELAY_BUILD});}
 }
+function hrTcpProbe(host,port){
+  return new Promise(resolve=>{
+    const started=Date.now();let socket,timer,done=false;
+    function finish(status,error){if(done)return;done=true;clearTimeout(timer);if(socket)socket.destroy();resolve({port,status,...(error?{error}:{}),elapsed_ms:Date.now()-started});}
+    try{socket=hrNet.connect({host,port,family:4});socket.once('connect',()=>finish('reachable'));socket.once('error',e=>finish('failed',/^[A-Z0-9_]+$/.test(e.code||'')?e.code:'TCP_ERROR'));timer=setTimeout(()=>finish('failed','TCP_TIMEOUT'),5000);}catch{finish('failed','TCP_ERROR');}
+  });
+}
 async function hrStartupProbes(){
+  if(HR_COURT_PROXY){
+    hrReport.court_proxy_transport=HR_COURT_PROXY.protocol;
+    hrReport.court_proxy_tcp=await Promise.all([80,443].map(port=>hrTcpProbe(HR_COURT_PROXY.host,port)));
+  }
   const tests=[
     ['HR_COURT_SEARCH','https://odluke.sudovi.hr/Document/DisplayList?q=povreda%20ugovora','court','search'],
     ['HR_COURT_DOCUMENT','https://odluke.sudovi.hr/Document/View?id=08c285a4-10ea-4515-86ef-7a9913caa2bd','court','document'],
