@@ -382,14 +382,64 @@ async function nlStartupProbes(){
   nlReport.status='completed';nlReport.completed_at=new Date().toISOString();
 }
 // Croatia — additive public-source transport. No alternate IP rotation or access-control bypass.
-const HR_RELAY_BUILD='hr-courts-v1.0.2';
+const HR_RELAY_BUILD='hr-courts-v1.0.3-single-egress';
 // Native XPages tree protocol documented by hm53-byte/croatian-case-law (Apache-2.0).
 const HR_AB_ACCESS_REVIEW_CONFIRMED=process.env.HR_AB_ACCESS_REVIEW_CONFIRMED==='true';
-const HR_COURT_IP_CONFIRMED=process.env.HR_COURTS_SINGLE_IP_CONFIRMED==='true';
+// Render uses multiple egress ranges. Only a pinned, independently checked proxy may carry HR court traffic.
+const hrNet=require('node:net'),hrTls=require('node:tls');
+function hrProxyConfig(raw){
+  if(!raw)return null;
+  try{
+    const u=new URL(raw);
+    if(!['http:','https:'].includes(u.protocol)||hrNet.isIP(u.hostname)!==4||!u.username||!u.password||u.pathname!=='/'||u.search||u.hash)return null;
+    const oct=u.hostname.split('.').map(Number);
+    if(oct[0]===0||oct[0]===10||oct[0]===127||oct[0]>=224||oct[0]===169&&oct[1]===254||oct[0]===172&&oct[1]>=16&&oct[1]<=31||oct[0]===192&&oct[1]===168||oct[0]===100&&oct[1]>=64&&oct[1]<=127)return null;
+    return {protocol:u.protocol,host:u.hostname,port:Number(u.port||(u.protocol==='https:'?443:80)),auth:'Basic '+Buffer.from(decodeURIComponent(u.username)+':'+decodeURIComponent(u.password),'utf8').toString('base64')};
+  }catch{return null;}
+}
+const HR_COURT_PROXY=hrProxyConfig(process.env.HR_COURT_PROXY_URL);
+const hrEgress={verified:false,checkedAt:0,status:HR_COURT_PROXY?'pending':'not_configured'};
+function hrProxyAgent(proxy){
+  const agent=new https.Agent({keepAlive:false,maxSockets:1});
+  agent.createConnection=function(opts,callback){
+    const host=opts.hostname||opts.host;
+    if(!['odluke.sudovi.hr','api.ipify.org'].includes(host))return callback(new Error('HR_PROXY_TARGET_DENIED'));
+    let done=false, socket=null,secure=null,timer=null;
+    function finish(err,value){if(done)return;done=true;clearTimeout(timer);if(err){if(secure)secure.destroy();else if(socket)socket.destroy();}callback(err,value);}
+    const transport=proxy.protocol==='https:'?https:http;
+    const authority=host+':443';
+    const connect=transport.request({host:proxy.host,port:proxy.port,method:'CONNECT',path:authority,agent:false,headers:{Host:authority,'Proxy-Authorization':proxy.auth}},()=>{});
+    timer=setTimeout(()=>{connect.destroy();finish(new Error('HR_PROXY_CONNECT_TIMEOUT'));},12000);
+    connect.on('error',()=>finish(new Error('HR_PROXY_CONNECT_FAILED')));
+    connect.on('connect',(res,sock,head)=>{
+      socket=sock;if(done){sock.destroy();return;}
+      if(res.statusCode!==200){finish(new Error('HR_PROXY_CONNECT_STATUS_'+res.statusCode));return;}
+      if(head.length)sock.unshift(head);
+      secure=hrTls.connect({socket:sock,servername:host,rejectUnauthorized:true,ALPNProtocols:['http/1.1']});
+      secure.once('secureConnect',()=>finish(null,secure));
+      secure.once('error',()=>finish(new Error('HR_PROXY_TLS_FAILED')));
+    });
+    connect.end();
+  };
+  return agent;
+}
+async function hrVerifyEgress(){
+  if(!HR_COURT_PROXY)throw Object.assign(new Error('HR_SINGLE_EGRESS_PROXY_NOT_CONFIGURED'),{status:503});
+  if(hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000)return;
+  hrEgress.verified=false;hrEgress.status='checking';
+  try{
+    const x=await hrFetchRaw({url:new URL('https://api.ipify.org/?format=json'),kind:'court_ip_probe'},'GET',{Accept:'application/json','User-Agent':'BHGY-egress-diagnostic/1.0'},'');
+    if(x.status!==200||x.body.length>1024)throw new Error('check_failed');
+    const ip=JSON.parse(x.body.toString('utf8')).ip;
+    if(ip!==HR_COURT_PROXY.host)throw new Error('ip_mismatch');
+    hrEgress.verified=true;hrEgress.checkedAt=Date.now();hrEgress.status='verified';
+  }catch{hrEgress.status='verification_failed';throw Object.assign(new Error('HR_SINGLE_EGRESS_IP_VERIFICATION_FAILED'),{status:503});}
+}
+
 const HR_AB_ENABLED=process.env.HR_AB_RELAY_ENABLED==='true';
 const hrReport={build:HR_RELAY_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
-  court_single_ip_confirmed:HR_COURT_IP_CONFIRMED,constitutional_relay_enabled:HR_AB_ENABLED,constitutional_access_review_confirmed:HR_AB_ACCESS_REVIEW_CONFIRMED,
-  note:'Startup probes only. The IP flag records operator confirmation, not technical IP verification. No requests are issued to a disabled source.',results:[]};
+  court_single_ip_confirmed:false,constitutional_relay_enabled:HR_AB_ENABLED,constitutional_access_review_confirmed:HR_AB_ACCESS_REVIEW_CONFIRMED,
+  note:'Court traffic requires a pinned IPv4 proxy and a matching external IP check. No direct fallback. AB access review remains unchanged.',results:[]};
 const hrBlocked={court:false,ab:false};
 const hrStates={court:{busy:false,last:0},ab:{busy:false,last:0}};
 const hrUuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -469,19 +519,22 @@ function hrPdfText(bytes){
 function hrFetchRaw(target,method,headers,payload){
   const u=target.url;
   return new Promise((resolve,reject)=>{
-    const req=https.request({hostname:u.hostname,port:443,path:u.pathname+u.search,method,headers},res=>{
+    const needsProxy=target.kind==='court'||target.kind==='court_ip_probe';
+    if(needsProxy&&!HR_COURT_PROXY){reject(new Error('HR_SINGLE_EGRESS_PROXY_NOT_CONFIGURED'));return;}
+    const agent=needsProxy?hrProxyAgent(HR_COURT_PROXY):undefined;
+    const req=https.request({hostname:u.hostname,port:443,path:u.pathname+u.search,method,headers,...(agent?{agent}:{})},res=>{
       const chunks=[];let size=0;
       res.on('data',c=>{size+=c.length;if(size>MAX_SOURCE_BYTES){req.destroy(new Error('SOURCE_TOO_LARGE'));return;}chunks.push(c);});
       res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));
       res.on('error',reject);res.on('aborted',()=>reject(new Error('SOURCE_ABORTED')));
     });
     const timer=setTimeout(()=>req.destroy(new Error('SOURCE_TIMEOUT')),22000);
-    req.on('close',()=>clearTimeout(timer));req.on('error',reject);
+    req.on('close',()=>{clearTimeout(timer);if(agent)agent.destroy();});req.on('error',reject);
     if(method==='POST')req.write(payload);req.end();
   });
 }
 async function hrFetchLimited(target,method,input,payload){
-  if(target.kind==='court'&&!HR_COURT_IP_CONFIRMED)throw Object.assign(new Error('HR_SINGLE_EGRESS_IP_NOT_CONFIRMED'),{status:503});
+  if(target.kind==='court'&&!HR_COURT_PROXY)throw Object.assign(new Error('HR_SINGLE_EGRESS_PROXY_NOT_CONFIGURED'),{status:503});
   if(target.kind==='ab'&&!HR_AB_ENABLED)throw Object.assign(new Error('HR_AB_RELAY_NOT_ENABLED'),{status:503});
   if(target.kind==='ab'&&!HR_AB_ACCESS_REVIEW_CONFIRMED)throw Object.assign(new Error('HR_AB_ACCESS_REVIEW_REQUIRED'),{status:503});
   if(hrBlocked[target.kind])throw Object.assign(new Error('HR_SOURCE_BLOCKED_REVIEW_REQUIRED'),{status:403});
@@ -489,6 +542,7 @@ async function hrFetchLimited(target,method,input,payload){
   if(state.busy)throw Object.assign(new Error('HR_RELAY_BUSY'),{status:429});
   state.busy=true;
   try{
+    if(target.kind==='court')await hrVerifyEgress();
     const wait=Math.max(0,1500-(Date.now()-state.last));if(wait)await new Promise(r=>setTimeout(r,wait));
     const h=hrHeaders(target,method,input,payload);let wire=payload;
     if(target.type==='tree_post'){const boundary='BHGY'+crypto.randomBytes(18).toString('hex');wire=hrMultipart(payload,boundary);h['Content-Type']='multipart/form-data; boundary='+boundary;h['Content-Length']=Buffer.byteLength(wire,'utf8');}
@@ -532,7 +586,7 @@ async function hrStartupProbes(){
     ['HR_AB_DOCUMENT','https://sljeme.usud.hr/usud/praksaw.nsf/fOdluka.xsp?action=openDocument&documentId=C12570D30061CE54C1258E8F00370EA7','ab','document']
   ];
   for(const [label,url,kind,type] of tests){
-    if(kind==='court'&&!HR_COURT_IP_CONFIRMED||kind==='ab'&&(!HR_AB_ENABLED||!HR_AB_ACCESS_REVIEW_CONFIRMED)||hrBlocked[kind]){hrReport.results.push({label,url,status:'not_tested',reason:hrBlocked[kind]?'Source refused access; operator review required.':kind==='court'?'Single egress IP not confirmed.':!HR_AB_ENABLED?'AB relay not enabled.':'AB access review after HTTP 403 not confirmed.'});continue;}
+    if(kind==='court'&&!HR_COURT_PROXY||kind==='ab'&&(!HR_AB_ENABLED||!HR_AB_ACCESS_REVIEW_CONFIRMED)||hrBlocked[kind]){hrReport.results.push({label,url,status:'not_tested',reason:hrBlocked[kind]?'Source refused access; operator review required.':kind==='court'?'Pinned single-IP proxy not configured.':!HR_AB_ENABLED?'AB relay not enabled.':'AB access review after HTTP 403 not confirmed.'});continue;}
     const started=Date.now();
     try{
       const t=hrValidateTarget(url,'GET','');if(!t)throw new Error('PROBE_VALIDATION_FAILED');
@@ -546,7 +600,7 @@ async function hrStartupProbes(){
 
 const server=http.createServer((req,res)=>{
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
-  if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
+  if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,court_single_ip_confirmed:hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000,court_proxy_configured:Boolean(HR_COURT_PROXY),court_egress_status:hrEgress.status,court_egress_checked_at:hrEgress.checkedAt?new Date(hrEgress.checkedAt).toISOString():null,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   // New routes only; legacy routing remains byte-for-byte below.
   if(req.url==='/api/nl-courts') {void nlCourtsRelay(req,res);return;}
   if(req.url==='/netherlands')return json(res,200,{...nlReport,web_search_blocked:nlWebBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
