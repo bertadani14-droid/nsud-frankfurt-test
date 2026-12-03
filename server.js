@@ -635,7 +635,46 @@ async function hrStartupProbes(){
   hrReport.status='completed';hrReport.completed_at=new Date().toISOString();
 }
 
+// Madrid — bounded connectivity diagnostic only; no source relay or access-control bypass.
+const ES_MADRID_DIAG_BUILD='es-madrid-diagnostic-v1.0.0';
+const ES_MADRID_FORM_URL='https://sede.madrid.es/portal/site/tramites/menuitem.274ba9620d68b4f560c44cf5a8a409a0/?vgnextoid=6b3d814231ede410VgnVCM1000000b205a0aRCRD&vgnextchannel=6b3d814231ede410VgnVCM1000000b205a0aRCRD&vgnextfmt=default';
+const esMadridReport={build:ES_MADRID_DIAG_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
+  note:'One fixed HTTPS GET at startup. No redirects, retries, cookies sent, proxy or source relay. Report reads do not contact upstream.',result:null};
+function esMadridProbe(){
+  return new Promise(resolve=>{
+    const started=Date.now();let settled=false,timer,req;
+    function finish(v){if(settled)return;settled=true;clearTimeout(timer);resolve({url:ES_MADRID_FORM_URL,method:'GET',elapsed_ms:Date.now()-started,...v});}
+    try{
+      req=https.get(ES_MADRID_FORM_URL,{agent:false,headers:{'User-Agent':'BHGY-Madrid-connectivity-diagnostic/1.0',Accept:'text/html,application/xhtml+xml','Accept-Encoding':'identity'}},res=>{
+        const h=res.headers,remote=res.socket?.remoteAddress||null,parts=[];let size=0,truncated=false;
+        const cap=512*1024;
+        function complete(){
+          const body=Buffer.concat(parts).toString('utf8');
+          const names=(h['set-cookie']||[]).map(v=>String(v).split('=',1)[0].trim()).filter(v=>/^[\w-]{1,80}$/.test(v));
+          const deny=/access denied|request rejected|forbidden|acceso denegado/i.test(body);
+          const challenge=/captcha|human verification|verify you are human/i.test(body);
+          const form=/<input\b[^>]*\bname\s*=\s*["']buscador\.normativa\.texto1["']/i.test(body)&&/name\s*=\s*["']validaDatos["']/i.test(body);
+          finish({outcome:'http_response',http_status:res.statusCode,remote_ip:remote,content_type:h['content-type']||null,body_bytes_inspected:size,body_truncated:truncated,
+            response_header_names:Object.keys(h).filter(k=>/^(?:server|content-type|retry-after|via|x-akamai[-\w]*|akamai[-\w]*)$/i.test(k)),
+            akamai_indicator_present:Object.keys(h).some(k=>/akamai/i.test(k))||/akamai|errors\.edgesuite\.net/i.test(body)||/akamai/i.test(h.server||''),
+            access_denied_indicator:deny,human_verification_indicator:challenge,application_session_cookie_present:names.includes('JSESSIONID'),route_cookie_present:names.includes('ROUTEID'),response_cookie_names:[...new Set(names)],
+            redirect_present:Boolean(h.location),form_shape_observed:form,form_access_verified:res.statusCode===200&&form&&!deny&&!challenge,access_cause_verified:false});
+        }
+        res.on('data',c=>{const left=cap-size;if(c.length>left){if(left>0)parts.push(c.subarray(0,left));size=cap;truncated=true;complete();res.destroy();return;}parts.push(c);size+=c.length;});
+        res.on('end',complete);res.on('aborted',()=>finish({outcome:'connection_error',code:'SOURCE_ABORTED'}));res.on('error',e=>finish({outcome:'connection_error',code:e.code||'SOURCE_ERROR'}));
+      });
+      timer=setTimeout(()=>{finish({outcome:'connection_error',code:'SOURCE_TIMEOUT'});req.destroy();},15000);
+      req.on('error',e=>finish({outcome:'connection_error',code:e.code||'NETWORK_ERROR'}));
+    }catch(e){finish({outcome:'connection_error',code:e.code||'NETWORK_ERROR'});}
+  });
+}
+async function esMadridStartupProbe(){
+  esMadridReport.result=await esMadridProbe();
+  esMadridReport.status='completed';esMadridReport.completed_at=new Date().toISOString();
+}
+
 const server=http.createServer((req,res)=>{
+  if(req.method==='GET'&&req.url==='/madrid')return json(res,200,esMadridReport);
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
   if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,court_single_ip_confirmed:hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000,court_proxy_configured:Boolean(HR_COURT_PROXY),court_egress_status:hrEgress.status,court_egress_diagnostic:hrEgress.diagnostic,court_egress_checked_at:hrEgress.checkedAt?new Date(hrEgress.checkedAt).toISOString():null,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   // New routes only; legacy routing remains byte-for-byte below.
@@ -654,6 +693,7 @@ const server=http.createServer((req,res)=>{
   return json(res,404,{error:'not found'});
 });
 server.listen(PORT,'0.0.0.0',async()=>{
+  void esMadridStartupProbe().catch(()=>{esMadridReport.status='error';esMadridReport.completed_at=new Date().toISOString();});
   void hrStartupProbes().catch(e=>{hrReport.status='error';hrReport.completed_at=new Date().toISOString();hrReport.error=String(e.message||e);});
   void nlStartupProbes().catch(e=>{nlReport.status='error';nlReport.completed_at=new Date().toISOString();nlReport.error=String(e.message||e);});
   report.dns=await resolveDns();
