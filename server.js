@@ -636,7 +636,7 @@ async function hrStartupProbes(){
 }
 
 // Madrid — bounded connectivity diagnostic only; no source relay or access-control bypass.
-const ES_MADRID_DIAG_BUILD='es-madrid-diagnostic-v1.0.0';
+const ES_MADRID_DIAG_BUILD='es-madrid-diagnostic-v1.0.1';
 const ES_MADRID_FORM_URL='https://sede.madrid.es/portal/site/tramites/menuitem.274ba9620d68b4f560c44cf5a8a409a0/?vgnextoid=6b3d814231ede410VgnVCM1000000b205a0aRCRD&vgnextchannel=6b3d814231ede410VgnVCM1000000b205a0aRCRD&vgnextfmt=default';
 const esMadridReport={build:ES_MADRID_DIAG_BUILD,region:report.region,status:'running',started_at:new Date().toISOString(),completed_at:null,
   note:'One fixed HTTPS GET at startup. No redirects, retries, cookies sent, proxy or source relay. Report reads do not contact upstream.',result:null};
@@ -673,8 +673,111 @@ async function esMadridStartupProbe(){
   esMadridReport.status='completed';esMadridReport.completed_at=new Date().toISOString();
 }
 
+// Madrid: restricted public-source transport; only after operator confirms authorized automated access.
+const ES_MADRID_RELAY_BUILD='es-madrid-relay-v1.0.0';
+const ES_MADRID_ACCESS_REVIEW_CONFIRMED=process.env.ES_MADRID_ACCESS_REVIEW_CONFIRMED==='true';
+const ES_MADRID_RELAY_ENABLED=process.env.ES_MADRID_RELAY_ENABLED==='true';
+const ES_MADRID_CHANNEL='6b3d814231ede410VgnVCM1000000b205a0aRCRD';
+const ES_MADRID_SEARCH_PATH=new URL(ES_MADRID_FORM_URL).pathname;
+const ES_MADRID_DETAIL_PATH='/portal/site/tramites/menuitem.5dd4485239c96e10f7a72106a8a409a0/';
+const esMadridSessions=new Map();
+const esMadridState={busy:false,last:0,blocked:false,blocked_reason:null,requests:0,last_upstream_status:null};
+function esMadridEliPath(p){return /^\/eli\/es-md-01860896\/(?:odnz|reg|alia|est|iurb)\/\d{4}\/\d{2}\/\d{2}\/(?:\d+|\(\d+\)|%28\d+%29)\/(?:dof|con\/\d{8})\/spa\/(?:html|pdf)$/i.test(p);}
+function esMadridTarget(raw){
+  if(typeof raw!=='string'||raw.length>5000||/[\r\n\\]/.test(raw))return null;
+  let u;try{u=new URL(raw);}catch{return null;}
+  if(u.protocol!=='https:'||u.hostname!=='sede.madrid.es'||u.port||u.username||u.password||u.hash)return null;
+  const p=u.pathname,q=u.searchParams,keys=[...q.keys()];
+  if(keys.some(k=>q.getAll(k).length!==1)||keys.some(k=>(q.get(k)||'').length>1500||/[\r\n\x00]/.test(q.get(k)||'')))return null;
+  if(esMadridEliPath(p))return !u.search?u:null;
+  const common=['vgnextfmt','vgnextchannel','vgnextoid'];
+  if(p===ES_MADRID_SEARCH_PATH){
+    const allowed=common.concat(['buscar','buscador.normativa.texto1','optexto1','disposicion','tema','marginal2','marginal3','vigente','desde','hasta','orden','validaDatos','page']);
+    if(keys.some(k=>!allowed.includes(k))||q.get('vgnextoid')!==ES_MADRID_CHANNEL||q.get('vgnextchannel')!==ES_MADRID_CHANNEL)return null;
+    if(q.has('page')&&(!/^\d{1,4}$/.test(q.get('page'))||+q.get('page')>999))return null;
+    if(q.has('optexto1')&&!['dentrotitulo','dentrotexto'].includes(q.get('optexto1')))return null;
+    if(q.has('buscar')&&q.get('buscar')!=='true')return null;
+  }else if(p===ES_MADRID_DETAIL_PATH||p==='/sites/v/index.jsp'){
+    const oid=q.get('vgnextoid')||'';
+    if(!/^[a-f0-9]{16}VgnVCM[a-z0-9]{10,40}RCRD$/i.test(oid)||q.get('vgnextchannel')!==ES_MADRID_CHANNEL)return null;
+    const allowed=common.concat(p===ES_MADRID_DETAIL_PATH?['version','eli']:['version','target','titulo1','titulo2','titulo3','titulo4','titulo5','titulo6','titulo7','titulo8','titulo9']);
+    if(keys.some(k=>!allowed.includes(k)))return null;
+    if(q.has('eli')&&!esMadridEliPath(q.get('eli')))return null;
+    if(q.has('version')&&q.get('version')!=='true')return null;
+    if(p==='/sites/v/index.jsp'&&(q.get('target')!=='texto'||!/^\d{1,5}$/.test(q.get('titulo1')||'')||keys.some(k=>/^titulo\d$/.test(k)&&!/^\d{1,5}$/.test(q.get(k)))))return null;
+  }else return null;
+  if(q.has('vgnextfmt')&&q.get('vgnextfmt')!=='default')return null;
+  return u;
+}
+function esMadridSession(id){
+  const now=Date.now();for(const [k,s] of esMadridSessions)if(s.expires<=now)esMadridSessions.delete(k);
+  if(id){if(!/^[a-f0-9]{48}$/.test(id))return null;const s=esMadridSessions.get(id);if(!s)return null;s.expires=now+600000;return s;}
+  if(esMadridSessions.size>=64)return null;
+  const s={id:crypto.randomBytes(24).toString('hex'),expires:now+600000,cookies:new Map()};esMadridSessions.set(s.id,s);return s;
+}
+function esMadridStoreCookies(session,headers){
+  const names=[];for(const line of headers['set-cookie']||[]){
+    const a=String(line).split(';'),m=/^([A-Za-z0-9_-]{1,80})=(.*)$/.exec(a.shift()||'');if(!m)continue;names.push(m[1]);
+    // Never capture/replay anti-bot tokens, authenticated cookies or browser-supplied cookies.
+    if(!['JSESSIONID','ROUTEID'].includes(m[1]))continue;
+    const attrs={};for(const item of a){const i=item.indexOf('=');attrs[(i<0?item:item.slice(0,i)).trim().toLowerCase()]=i<0?'':item.slice(i+1).trim();}
+    if(attrs.domain&&!['sede.madrid.es','.sede.madrid.es'].includes(attrs.domain.toLowerCase()))continue;
+    if(attrs.path&&attrs.path!=='/')continue;
+    if(!m[2]||attrs['max-age']==='0'||(attrs.expires&&Date.parse(attrs.expires)<=Date.now())){session.cookies.delete(m[1]);continue;}
+    if(/^[A-Za-z0-9._~+%=-]{1,256}$/.test(m[2]))session.cookies.set(m[1],{value:m[2],expires:attrs['max-age']&&/^\d+$/.test(attrs['max-age'])?Date.now()+Number(attrs['max-age'])*1000:attrs.expires&&Number.isFinite(Date.parse(attrs.expires))?Date.parse(attrs.expires):session.expires});
+  }return [...new Set(names)];
+}
+function esMadridSourceFetch(u,session){
+  const h={'User-Agent':'BHGY-Madrid-official-source-relay/1.0',Accept:'text/html,application/xhtml+xml,application/pdf','Accept-Encoding':'identity','Accept-Language':'es-ES,es;q=0.9'};
+  const pairs=[];for(const [k,v] of session.cookies){if(v.expires>Date.now())pairs.push(k+'='+v.value);else session.cookies.delete(k);}
+  if(pairs.length)h.Cookie=pairs.join('; ');
+  return new Promise((resolve,reject)=>{
+    const req=https.request({hostname:u.hostname,port:443,path:u.pathname+u.search,method:'GET',headers:h,agent:false},res=>{
+      const chunks=[];let size=0;res.on('data',c=>{size+=c.length;if(size>MAX_SOURCE_BYTES){req.destroy(new Error('SOURCE_TOO_LARGE'));return;}chunks.push(c);});
+      res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));res.on('aborted',()=>reject(new Error('SOURCE_ABORTED')));res.on('error',reject);
+    });const timer=setTimeout(()=>req.destroy(new Error('SOURCE_TIMEOUT')),22000);req.on('close',()=>clearTimeout(timer));req.on('error',reject);req.end();
+  });
+}
+function esMadridRefusal(x){
+  if([401,403,429].includes(x.status))return 'HTTP_'+x.status;
+  if(!/html/i.test(x.headers['content-type']||''))return null;
+  const t=x.body.subarray(0,20000).toString('utf8');
+  if(/<title\b[^>]*>[^<]*(?:access denied|request rejected|forbidden|captcha|human verification|verify you are human|acceso denegado|just a moment)/i.test(t)||/^\s*(?:access denied|request rejected|verify you are human)/i.test(t))return 'SOURCE_ACCESS_CHALLENGE';
+  return null;
+}
+async function esMadridRelay(req,res){
+  if(req.method!=='POST')return json(res,405,{error:'METHOD_NOT_ALLOWED'});
+  if(!TOKEN||Buffer.byteLength(TOKEN,'utf8')<32)return json(res,503,{error:'ES_MADRID_TOKEN_NOT_CONFIGURED'});
+  if(!tokenMatches(req))return json(res,401,{error:'UNAUTHORIZED'});
+  if(!ES_MADRID_RELAY_ENABLED||!ES_MADRID_ACCESS_REVIEW_CONFIRMED)return json(res,503,{error:'ES_MADRID_ACCESS_REVIEW_REQUIRED'});
+  if(esMadridState.blocked)return json(res,403,{error:'ES_MADRID_SOURCE_BLOCKED_REVIEW_REQUIRED'});
+  if(!esMadridReport.result?.form_access_verified)return json(res,503,{error:'ES_MADRID_STARTUP_ACCESS_NOT_VERIFIED'});
+  let input;try{input=JSON.parse(await receiveBody(req));}catch{return json(res,400,{error:'INVALID_JSON'});}
+  if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['url','session_id'].includes(k)))return json(res,400,{error:'INVALID_REQUEST'});
+  const u=esMadridTarget(input.url);if(!u)return json(res,400,{error:'ES_MADRID_URL_NOT_ALLOWED'});
+  if(esMadridState.busy)return json(res,429,{error:'ES_MADRID_RELAY_BUSY'});
+  const session=esMadridSession(input.session_id);if(!session)return json(res,409,{error:'ES_MADRID_SESSION_UNAVAILABLE'});
+  esMadridState.busy=true;
+  try{
+    const wait=Math.max(0,1200-(Date.now()-esMadridState.last));if(wait)await new Promise(r=>setTimeout(r,wait));
+    esMadridState.last=Date.now();esMadridState.requests++;
+    const x=await esMadridSourceFetch(u,session);esMadridState.last_upstream_status=x.status;
+    const names=esMadridStoreCookies(session,x.headers),refusal=esMadridRefusal(x);
+    if(refusal){esMadridState.blocked=true;esMadridState.blocked_reason=refusal;esMadridSessions.clear();}
+    const reply={'Content-Type':x.headers['content-type']||'application/octet-stream','Cache-Control':'no-store','X-ES-Madrid-Relay':ES_MADRID_RELAY_BUILD,'X-ES-Upstream-Status':String(x.status),'X-ES-Response-Cookie-Names':names.join(','),'X-ES-App-Cookie-Names':[...session.cookies.keys()].join(',')};
+    if(!refusal)reply['X-ES-Session-Id']=session.id;
+    if(x.headers['content-encoding'])reply['Content-Encoding']=x.headers['content-encoding'];
+    if(Object.keys(x.headers).some(k=>/akamai/i.test(k)))reply['X-ES-Akamai-Observed']='true';
+    if(refusal==='SOURCE_ACCESS_CHALLENGE')reply['X-ES-Access-Challenge']='true';
+    if(x.status>=300&&x.status<400&&x.headers.location){let dest;try{dest=new URL(x.headers.location,u).href;}catch{}if(!dest||!esMadridTarget(dest))return json(res,502,{error:'ES_MADRID_REDIRECT_NOT_ALLOWED'});reply['X-ES-Upstream-Location']=dest;}
+    if(!res.destroyed){res.writeHead(200,reply);res.end(x.body);}
+  }catch(e){return json(res,502,{error:'ES_MADRID_UPSTREAM_ERROR',reason:['SOURCE_TIMEOUT','SOURCE_TOO_LARGE','SOURCE_ABORTED'].includes(e.message)?e.message:'NETWORK_ERROR'});}
+  finally{esMadridState.busy=false;}
+}
+
 const server=http.createServer((req,res)=>{
-  if(req.method==='GET'&&req.url==='/madrid')return json(res,200,esMadridReport);
+  if(req.url==='/api/es-madrid'){void esMadridRelay(req,res);return;}
+  if(req.method==='GET'&&/^\/madrid\/?$/.test(req.url.split('?')[0]))return json(res,200,{...esMadridReport,relay_build:ES_MADRID_RELAY_BUILD,relay_enabled:ES_MADRID_RELAY_ENABLED,access_review_confirmed:ES_MADRID_ACCESS_REVIEW_CONFIRMED,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32),relay_state:{...esMadridState}});
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
   if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,court_single_ip_confirmed:hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000,court_proxy_configured:Boolean(HR_COURT_PROXY),court_egress_status:hrEgress.status,court_egress_diagnostic:hrEgress.diagnostic,court_egress_checked_at:hrEgress.checkedAt?new Date(hrEgress.checkedAt).toISOString():null,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   // New routes only; legacy routing remains byte-for-byte below.
