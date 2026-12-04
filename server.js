@@ -709,16 +709,22 @@ return {report,start};
 
 // LT006 public e-Seimas transport; scoped authenticated relay, no challenge handling.
 const ltRelay=(()=>{
-  const BUILD='lt-seimas-relay-v1.0.0',F='searchCompositeComponent:contentForm',T=F+':resultsTable',S=F+':searchButton';
+  // Keep the deployed GAS client's exact protocol build identifier.
+  const BUILD='lt-seimas-relay-v1.0.0',REVISION='1.0.1-buildnumber-fix',F='searchCompositeComponent:contentForm',T=F+':resultsTable',S=F+':searchButton';
   const sessions=new Map(), TTL=300000, MAX_SESSIONS=32, MAX_BYTES=15000000;
   let busy=false, blocked=false, lastStart=0;
   function target(raw,method){
     if(typeof raw!=='string'||raw.length>2000||/[\s\\]/.test(raw))return null;
     let u;try{u=new URL(raw);}catch{return null;}
-    if(u.protocol!=='https:'||!['e-seimasx.lrs.lt','e-seimas.lrs.lt'].includes(u.hostname)||u.username||u.password||u.port||u.hash||u.search)return null;
+    if(u.protocol!=='https:'||!['e-seimasx.lrs.lt','e-seimas.lrs.lt'].includes(u.hostname)||u.username||u.password||u.port||u.hash)return null;
     const p=u.pathname,id='(?:TAIS\\.\\d+|[a-fA-F0-9]{32})';
-    if(method==='POST')return p==='/portal/simpleSearch/lt'?u:null;
-    if(method!=='GET')return null;
+    // Native JSF form action, observed in HAR. Only POST on this exact path may carry buildNumber.
+    if(method==='POST'){
+      if(p!=='/portal/simpleSearch/lt')return null;
+      if(u.search&&!/^\?buildNumber=[a-fA-F0-9]{40}$/.test(u.search))return null;
+      return u;
+    }
+    if(method!=='GET'||u.search)return null;
     return p==='/'||p==='/portal/simpleSearch/lt'||new RegExp('^/rs/(?:legalact/TAD/'+id+'|actualedition/'+id+'/[A-Za-z0-9]+)/?$').test(p)||new RegExp('^/portal/legalActEditions/lt/TAD/'+id+'/?$').test(p)?u:null;
   }
   function validPost(payload){
@@ -772,8 +778,8 @@ const ltRelay=(()=>{
     try{
       if(!s.bootstrapped&&u.pathname!=='/'){const b=await fetchSource(s,new URL(u.origin+'/'),'GET','',trace);if(b.r.status!==200)throw failure('BOOTSTRAP_HTTP_'+b.r.status,502,trace);s.bootstrapped=true;}
       const x=await fetchSource(s,u,method,p.payload||'',trace);if(u.pathname==='/'&&x.r.status===200)s.bootstrapped=true;s.last=Date.now();
-      const r=x.r;return json(res,200,{status:'ok',build:BUILD,session_id:sid,url:x.url,upstream_status:r.status,content_type:r.headers['content-type']||'',body_base64:r.body.toString('base64'),sha256:crypto.createHash('sha256').update(r.body).digest('hex'),trace});
-    }catch(e){sessions.delete(sid);return json(res,e.status||502,{error:e.message,trace:e.trace||trace,build:BUILD});}finally{busy=false;}
+      const r=x.r;return json(res,200,{status:'ok',build:BUILD,revision:REVISION,session_id:sid,url:x.url,upstream_status:r.status,content_type:r.headers['content-type']||'',body_base64:r.body.toString('base64'),sha256:crypto.createHash('sha256').update(r.body).digest('hex'),trace});
+    }catch(e){sessions.delete(sid);return json(res,e.status||502,{error:e.message,trace:e.trace||trace,build:BUILD,revision:REVISION});}finally{busy=false;}
   }
   return {handler,target,validPost,fetchSource,setCookies,cookies};
 })();
