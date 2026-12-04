@@ -707,7 +707,79 @@ async function start(){if(report.status!=='not_started')return;report.status='ru
 return {report,start};
 })();
 
+// LT006 public e-Seimas transport; scoped authenticated relay, no challenge handling.
+const ltRelay=(()=>{
+  const BUILD='lt-seimas-relay-v1.0.0',F='searchCompositeComponent:contentForm',T=F+':resultsTable',S=F+':searchButton';
+  const sessions=new Map(), TTL=300000, MAX_SESSIONS=32, MAX_BYTES=15000000;
+  let busy=false, blocked=false, lastStart=0;
+  function target(raw,method){
+    if(typeof raw!=='string'||raw.length>2000||/[\s\\]/.test(raw))return null;
+    let u;try{u=new URL(raw);}catch{return null;}
+    if(u.protocol!=='https:'||!['e-seimasx.lrs.lt','e-seimas.lrs.lt'].includes(u.hostname)||u.username||u.password||u.port||u.hash||u.search)return null;
+    const p=u.pathname,id='(?:TAIS\\.\\d+|[a-fA-F0-9]{32})';
+    if(method==='POST')return p==='/portal/simpleSearch/lt'?u:null;
+    if(method!=='GET')return null;
+    return p==='/'||p==='/portal/simpleSearch/lt'||new RegExp('^/rs/(?:legalact/TAD/'+id+'|actualedition/'+id+'/[A-Za-z0-9]+)/?$').test(p)||new RegExp('^/portal/legalActEditions/lt/TAD/'+id+'/?$').test(p)?u:null;
+  }
+  function validPost(payload){
+    if(typeof payload!=='string'||Buffer.byteLength(payload)>10000)return false;
+    const p=new URLSearchParams(payload),src=p.get('jakarta.faces.source');
+    const common=['jakarta.faces.partial.ajax','jakarta.faces.source','jakarta.faces.partial.execute','jakarta.faces.partial.render','jakarta.faces.ViewState'];
+    const search=[S,F+'_SUBMIT',F+':paramTitle',F+':titleSearchOptionSelect'];
+    const page=['jakarta.faces.behavior.event','jakarta.faces.partial.event',...['_pagination','_first','_rows','_skipChildren','_encodeFeature','_rppDD','_selection'].map(x=>T+x)];
+    if(![S,T].includes(src)||[...p.keys()].some(k=>!common.concat(src===S?search:page).includes(k)))return false;
+    if([...new Set(p.keys())].some(k=>p.getAll(k).length>(k===T+'_rppDD'?2:1)))return false;
+    if(p.get('jakarta.faces.partial.ajax')!=='true'||!p.get('jakarta.faces.ViewState')||p.get('jakarta.faces.ViewState').length>4000)return false;
+    if(src===S)return p.get(S)===S&&p.get(F+'_SUBMIT')==='1'&&p.get('jakarta.faces.partial.execute')==='@all'&&p.get('jakarta.faces.partial.render')===F+':searchParamPane '+F+':resultsPanel navBarForm navForm lastEventsPanel'&&['PHRASE','ALL_WORDS'].includes(p.get(F+':titleSearchOptionSelect'))&&!!p.get(F+':paramTitle')&&p.get(F+':paramTitle').length<=500;
+    const first=p.get(T+'_first'),rows=p.get(T+'_rows');
+    return p.get('jakarta.faces.partial.execute')===T&&p.get('jakarta.faces.partial.render')===T&&p.get('jakarta.faces.behavior.event')==='page'&&p.get('jakarta.faces.partial.event')==='page'&&p.get(T+'_pagination')==='true'&&p.get(T+'_skipChildren')==='true'&&p.get(T+'_encodeFeature')==='true'&&/^\d{1,5}$/.test(first||'')&&['10','20','50'].includes(rows)&&Number(first)%Number(rows)===0&&p.getAll(T+'_rppDD').every(x=>['10','20','50'].includes(x))&&(!p.has(T+'_selection')||p.get(T+'_selection')==='');
+  }
+  function setCookies(s,u,lines){for(const line of lines||[]){const pieces=line.split(';'), first=pieces.shift(),i=first.indexOf('=');if(i<=0)continue;const name=first.slice(0,i).trim(),value=first.slice(i+1).trim();if(!['JSESSIONID','oam.Flash.RENDERMAP.TOKEN'].includes(name)||/[\r\n]/.test(value))continue;const a=Object.fromEntries(pieces.map(x=>{const [k,...v]=x.trim().split('=');return[k.toLowerCase(),v.join('=')];}));const path=a.path&&a.path.startsWith('/')?a.path:(u.pathname.slice(0,u.pathname.lastIndexOf('/')+1)||'/'), key=u.hostname+'\t'+path+'\t'+name;if(a['max-age']!==undefined&&Number(a['max-age'])<=0||a['max-age']===undefined&&a.expires&&Date.parse(a.expires)<=Date.now())s.jar.delete(key);else s.jar.set(key,{host:u.hostname,path,name,value});}}
+  function cookies(s,u){return [...s.jar.values()].filter(c=>c.host===u.hostname&&(u.pathname===c.path||u.pathname.startsWith(c.path.endsWith('/')?c.path:c.path+'/'))).sort((a,b)=>b.path.length-a.path.length);}
+  function request(u,method,payload,cs){return new Promise((resolve,reject)=>{
+    const headers={'User-Agent':'BLG-source-connectivity-diagnostic/1.0','Accept':method==='POST'?'application/xml, text/xml, */*':'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.1','Accept-Encoding':'identity'};
+    if(cs.length)headers.Cookie=cs.map(c=>c.name+'='+c.value).join('; ');
+    if(method==='POST'){headers['Content-Type']='application/x-www-form-urlencoded; charset=UTF-8';headers['Content-Length']=Buffer.byteLength(payload);headers['Faces-Request']='partial/ajax';headers['X-Requested-With']='XMLHttpRequest';headers.Referer=u.origin+'/portal/simpleSearch/lt';}
+    const req=https.request(u,{method,headers},res=>{const chunks=[];let size=0;res.on('data',c=>{size+=c.length;if(size>MAX_BYTES)res.destroy(new Error('SOURCE_TOO_LARGE'));else chunks.push(c);});res.on('aborted',()=>reject(new Error('SOURCE_ABORTED')));res.on('error',reject);res.on('end',()=>{try{let body=Buffer.concat(chunks);const enc=res.headers['content-encoding'];if(enc&&enc!=='identity'){const z=require('node:zlib'),opt={maxOutputLength:MAX_BYTES};body=enc==='gzip'?z.gunzipSync(body,opt):enc==='br'?z.brotliDecompressSync(body,opt):enc==='deflate'?z.inflateSync(body,opt):null;if(!body)throw Error('UNSUPPORTED_ENCODING');}resolve({status:res.statusCode,headers:res.headers,body});}catch(e){reject(e);}});});
+    const timer=setTimeout(()=>req.destroy(new Error('SOURCE_TIMEOUT')),12000);req.on('close',()=>clearTimeout(timer));req.on('error',reject);req.end(method==='POST'?payload:undefined);
+  });}
+  function failure(code,status,trace){return Object.assign(new Error(code),{status,trace});}
+  async function fetchSource(s,u,method,payload,trace,send=request){for(let i=0;i<5;i++){
+    if(s.calls>=20)throw failure('SOURCE_REQUEST_LIMIT',429,trace);
+    const pause=300-(Date.now()-lastStart);if(pause>0)await new Promise(r=>setTimeout(r,pause));lastStart=Date.now();s.calls++;
+    const cs=cookies(s,u),r=await send(u,method,payload,cs),h=r.headers||{},sets=h['set-cookie']||[],body=r.body,txt=body.toString('utf8',0,Math.min(body.length,12000));
+    const denial=h['cf-mitigated']==='challenge'||/<title>\s*(?:Access Denied|Forbidden|Just a moment)|Unauthorized Request Blocked|cf-chl-/i.test(txt);
+    trace.push({url:u.href,method,http_status:r.status,content_type:h['content-type']||null,server:h.server||null,cf_ray:h['cf-ray']||null,cf_mitigated:h['cf-mitigated']||null,retry_after:h['retry-after']||null,request_cookie_names:cs.map(c=>c.name),response_cookie_names:sets.map(x=>x.split('=',1)[0]),block_indication:denial?'access_or_challenge_page':null,transport:'frankfurt_relay'});
+    if(denial||[401,403,429].includes(r.status)){blocked=true;throw failure('SOURCE_ACCESS_LIMITED',r.status===429?429:403,trace);}
+    setCookies(s,u,sets);
+    if([301,302,303,307,308].includes(r.status)){if(!h.location)throw failure('REDIRECT_MISSING',502,trace);let v;try{v=new URL(h.location,u);}catch{throw failure('REDIRECT_INVALID',502,trace);}if(method==='POST'&&v.hostname!==u.hostname)throw failure('CROSS_HOST_POST_REDIRECT',502,trace);if(r.status===303||[301,302].includes(r.status)&&method==='POST'){method='GET';payload='';}u=target(v.href,method);if(!u)throw failure('REDIRECT_NOT_ALLOWED',502,trace);continue;}
+    return {r,url:u.href};
+  }throw failure('REDIRECT_LIMIT',502,trace);}
+  async function handler(req,res){
+    if(req.method!=='POST')return json(res,405,{error:'METHOD_NOT_ALLOWED'});
+    if(!TOKEN||Buffer.byteLength(TOKEN,'utf8')<32)return json(res,503,{error:'LT_RELAY_NOT_CONFIGURED'});
+    if(!tokenMatches(req))return json(res,401,{error:'UNAUTHORIZED'});
+    let p;try{p=JSON.parse(await receiveBody(req));}catch{return json(res,400,{error:'INVALID_REQUEST'});}
+    if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).some(k=>!['url','method','payload','session_id'].includes(k)))return json(res,400,{error:'INVALID_REQUEST'});
+    const method=p.method||'GET',u=target(p.url,method);if(!u||method==='POST'&&!validPost(p.payload)||method==='GET'&&p.payload)return json(res,400,{error:'SOURCE_REQUEST_NOT_ALLOWED'});
+    if(blocked)return json(res,403,{error:'SOURCE_ACCESS_LIMITED_OPERATOR_REVIEW'});
+    for(const [k,s] of sessions)if(Date.now()-s.last>TTL)sessions.delete(k);
+    let sid=p.session_id,s=sid?sessions.get(sid):null;if(sid&&!s)return json(res,409,{error:'SESSION_EXPIRED'});
+    if(method==='POST'&&!s)return json(res,409,{error:'SESSION_REQUIRED'});
+    if(busy)return json(res,429,{error:'LT_RELAY_BUSY'});
+    if(!s){if(sessions.size>=MAX_SESSIONS)return json(res,429,{error:'SESSION_LIMIT'});sid=crypto.randomBytes(24).toString('hex');s={jar:new Map(),last:Date.now(),calls:0,bootstrapped:false};sessions.set(sid,s);}
+    busy=true;const trace=[];
+    try{
+      if(!s.bootstrapped&&u.pathname!=='/'){const b=await fetchSource(s,new URL(u.origin+'/'),'GET','',trace);if(b.r.status!==200)throw failure('BOOTSTRAP_HTTP_'+b.r.status,502,trace);s.bootstrapped=true;}
+      const x=await fetchSource(s,u,method,p.payload||'',trace);if(u.pathname==='/'&&x.r.status===200)s.bootstrapped=true;s.last=Date.now();
+      const r=x.r;return json(res,200,{status:'ok',build:BUILD,session_id:sid,url:x.url,upstream_status:r.status,content_type:r.headers['content-type']||'',body_base64:r.body.toString('base64'),sha256:crypto.createHash('sha256').update(r.body).digest('hex'),trace});
+    }catch(e){sessions.delete(sid);return json(res,e.status||502,{error:e.message,trace:e.trace||trace,build:BUILD});}finally{busy=false;}
+  }
+  return {handler,target,validPost,fetchSource,setCookies,cookies};
+})();
+
 const server=http.createServer((req,res)=>{
+  if(req.url==='/api/lt-seimas') {void ltRelay.handler(req,res);return;}
   if(req.method==='GET'&&req.url.split('?')[0]==='/lithuania')return json(res,200,ltDiagnostics.report);
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
   if(req.method==='GET'&&req.url.split('?')[0]==='/croatia')return json(res,200,{...hrReport,court_single_ip_confirmed:hrEgress.verified&&Date.now()-hrEgress.checkedAt<1800000,court_proxy_configured:Boolean(HR_COURT_PROXY),court_egress_status:hrEgress.status,court_egress_diagnostic:hrEgress.diagnostic,court_egress_checked_at:hrEgress.checkedAt?new Date(hrEgress.checkedAt).toISOString():null,source_blocked:hrBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
