@@ -710,7 +710,7 @@ return {report,start};
 // LT006 public e-Seimas transport; scoped authenticated relay, no challenge handling.
 const ltRelay=(()=>{
   // Keep the deployed GAS client's exact protocol build identifier.
-  const BUILD='lt-seimas-relay-v1.0.0',REVISION='1.0.1-buildnumber-fix',F='searchCompositeComponent:contentForm',T=F+':resultsTable',S=F+':searchButton';
+  const BUILD='lt-seimas-relay-v1.0.0',REVISION='1.0.2-edition-list-get',F='searchCompositeComponent:contentForm',T=F+':resultsTable',S=F+':searchButton';
   const sessions=new Map(), TTL=300000, MAX_SESSIONS=32, MAX_BYTES=15000000;
   let busy=false, blocked=false, lastStart=0;
   function target(raw,method){
@@ -724,7 +724,13 @@ const ltRelay=(()=>{
       if(u.search&&!/^\?buildNumber=[a-fA-F0-9]{40}$/.test(u.search))return null;
       return u;
     }
-    if(method!=='GET'||u.search)return null;
+    if(method!=='GET')return null;
+    // HAR-confirmed public version list, strictly one documentId and category=TAD.
+    if(p==='/portal/legalActEditions/lt'){
+      const pairs=[...u.searchParams.entries()];
+      return pairs.length===2&&u.searchParams.getAll('documentId').length===1&&u.searchParams.getAll('category').length===1&&new RegExp('^'+id+'$').test(u.searchParams.get('documentId')||'')&&u.searchParams.get('category')==='TAD'?u:null;
+    }
+    if(u.search)return null;
     return p==='/'||p==='/portal/simpleSearch/lt'||new RegExp('^/rs/(?:legalact/TAD/'+id+'|actualedition/'+id+'/[A-Za-z0-9]+)/?$').test(p)||new RegExp('^/portal/legalActEditions/lt/TAD/'+id+'/?$').test(p)?u:null;
   }
   function validPost(payload){
