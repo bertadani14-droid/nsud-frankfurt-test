@@ -790,7 +790,174 @@ const ltRelay=(()=>{
   return {handler,target,validPost,fetchSource,setCookies,cookies};
 })();
 
+// MT/CY public-source relay. Isolated routes; existing relay contracts unchanged.
+const mtcyRelay=(()=>{
+  const BUILD='mt-cy-relay-v1.0.0', MAX_PDF_TEXT=2*1024*1024;
+  const MT='ecourts.gov.mt', CYLAW=['www.cylaw.org','cylaw.org'];
+  const flags={mt:process.env.MT_COURTS_ACCESS_REVIEW_CONFIRMED==='true',cylaw:process.env.CY_CYLAW_ACCESS_REVIEW_CONFIRMED==='true'};
+  const state=new Map();
+  const mtBase='/onlineservices/Judgements', cols=['JudgementId','CaseJudgementId','TypeJudgementId','JudgementDate','Reference','Court','Parties','Judges','Details','','AppealedCivil','Appealed_acc','Appealed_ag'];
+  const mtFormKeys=['datefromCache','datetoCache','dateOptionJud','RefNo','RefYear','SequenceLetterNumber','CourtId','CourtString','JudiciaryId','JudiciaryString','Litigant_1','Litigant_2','ECLI','SearchString','Keywords','KeywordsId','KeywordsIdChecked','AllKeywords','SelectedJudgement','FastTextSearch'];
+  const mtModelKeys=['RefNo','RefYear','SequenceLetterNumber','judgementDateFrom','judgementDateTo','CourtId','CourtString','JudiciaryId','JudiciaryString','Litigant_1','Litigant_2','ECLI','Keywords','KeywordsId','KeywordsIdChecked','TypeKeyword','dateOptionJud','SearchString','iTotalRecords','iTotalDisplayRecords','page','numberRecordPage','SelectedJudgement','FastTextSearch','AppealedFlag','MatchKeywords','isSearchByKeyword','AllKeywords','SearchAll','message','judgements','isMaltese','OneThousandLimit'];
+  const unid='[a-f0-9]{32}', uuid='[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
+  const isObj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+  const only=(o,keys)=>isObj(o)&&Object.keys(o).every(k=>keys.includes(k));
+  const scalar=(v,max=1000)=>v===null||typeof v==='boolean'||Number.isSafeInteger(v)&&Math.abs(v)<=1000000000||typeof v==='string'&&v.length<=max&&!/[\x00-\x1f\x7f]/.test(v);
+  const integer=(n,min,max)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
+  const digits=(s,min=0,max=1000000000)=>typeof s==='string'&&/^\d{1,10}$/.test(s)&&Number(s)>=min&&Number(s)<=max;
+  const safeQuery=(u,keys)=>[...u.searchParams.keys()].every(k=>keys.includes(k)&&u.searchParams.getAll(k).length===1)&&[...u.searchParams.values()].every(v=>v.length<=1000&&!/[\x00-\x1f\x7f]/.test(v));
+  const searchSpec=x=>only(x,['value','regex'])&&typeof x.value==='string'&&scalar(x.value,500)&&x.regex===false;
+  function mtSearchJson(raw){
+    let x;try{x=JSON.parse(raw);}catch{return null;}
+    if(!only(x,['draw','columns','order','start','length','search','JudgementFormSearchViewModel'])||!integer(x.draw,1,1000000)||!integer(x.start,0,100000)||!integer(x.length,1,100)||!searchSpec(x.search)||!Array.isArray(x.columns)||x.columns.length!==cols.length||!Array.isArray(x.order)||x.order.length)return null;
+    if(x.columns.some((c,i)=>!only(c,['data','name','searchable','orderable','search'])||c.data!==cols[i]||c.name!==''||c.searchable!==true||c.orderable!==false||!searchSpec(c.search)))return null;
+    const m=x.JudgementFormSearchViewModel;
+    if(!only(m,mtModelKeys)||Object.values(m).some(v=>!scalar(v))||m.judgements!=null||m.message!=null)return null;
+    if(!['dateOptionAlways','dateOptionBetween'].includes(m.dateOptionJud)&&!(typeof m.dateOptionJud==='string'&&/^dateOption[A-Za-z]{1,30}$/.test(m.dateOptionJud)))return null;
+    return JSON.stringify(x);
+  }
+  function mtSearchForm(raw){
+    const form=new URLSearchParams(raw),pairs=[...form.entries()];
+    if(!pairs.length||pairs.length>mtFormKeys.length+1||pairs.some(([k,v])=>!mtFormKeys.includes(k)||!scalar(v)||form.getAll(k).length>(k==='FastTextSearch'?2:1)))return null;
+    return pairs;
+  }
+  function mtMultipart(pairs,token){
+    if(typeof token!=='string'||! /^(?:[A-Za-z0-9_-]){30,512}$/.test(token))throw failure('SOURCE_FORM_TOKEN_MISSING',502,200);
+    pairs=[...pairs,['__RequestVerificationToken',token]];
+    // Native HTML form uses multipart; reconstruct only observed field names, never upload files.
+    const boundary='BLG'+crypto.randomBytes(18).toString('hex');
+    const body=pairs.map(([k,v])=>'--'+boundary+'\r\nContent-Disposition: form-data; name="'+k+'"\r\n\r\n'+v+'\r\n').join('')+'--'+boundary+'--\r\n';
+    return {body,contentType:'multipart/form-data; boundary='+boundary};
+  }
+  function target(country,raw,method,payload){
+    if(typeof raw!=='string'||raw.length>5000||/[\x00-\x20\x7f\\]/.test(raw)||/%(?:00|0a|0d|2f|5c)/i.test(raw.split('?')[0]))return null;
+    let u;try{u=new URL(raw);}catch{return null;}
+    if(u.protocol!=='https:'||u.port||u.username||u.password||u.hash)return null;
+    const p=u.pathname,q=u.searchParams,host=u.hostname,keys=[...q.keys()];
+    const result=(kind,type,extra={})=>({u,kind,type,method,payload,...extra});
+    if(country==='MT'&&host===MT){
+      if(method==='GET'&&!payload){
+        if(p===mtBase&&!u.search)return result('mt','form');
+        if([mtBase+'/Details',mtBase+'/PrintPdf'].includes(p)&&safeQuery(u,['JudgementId','CaseJudgementId'])&&keys.length===2&&digits(q.get('JudgementId'))&&digits(q.get('CaseJudgementId'))&&(Number(q.get('JudgementId'))>0||Number(q.get('CaseJudgementId'))>0))return result('mt',p.endsWith('/PrintPdf')?'pdf':'document');
+      }
+      if(method==='POST'&&!u.search){
+        if(p==='/onlineservices/judgements/searchJson'){const wire=mtSearchJson(payload);if(wire)return result('mt','search',{payload:wire,contentType:'application/json; charset=UTF-8'});}
+        if(p===mtBase+'/Search'){const f=mtSearchForm(payload);if(f)return result('mt','search_form',{formPairs:f});}
+      }
+      return null;
+    }
+    if(country!=='CY'||method!=='GET'||payload)return null;
+    const cmd=(allowed)=>safeQuery(u,allowed)&&keys.every(k=>!['OpenDocument','opendocument','OpenForm','openform','Openform','OpenView'].includes(k)||q.get(k)==='');
+    const dominoPdf=(rest,pattern)=>{const m=pattern.exec(rest);if(!m||u.search)return false;let name;try{name=decodeURIComponent(m[1]);}catch{return false;}return name.length<=300&&!name.startsWith('.')&&/\.pdf$/i.test(name)&&!/[\x00-\x1f\x7f/\\]/.test(name);};
+    if(host==='www.mof.gov.cy'&&p.toLowerCase().startsWith('/mof/gpo/gazette.nsf/')){
+      const rest=p.slice('/mof/gpo/gazette.nsf/'.length);
+      if(dominoPdf(rest,new RegExp('^'+unid+'/(?:\\$|%24)file/([^/]+)$','i')))return result('cy_gazette','pdf');
+      if(new RegExp('^All/'+unid+'$','i').test(rest)&&cmd(['OpenDocument','highlight'])&&q.has('OpenDocument'))return result('cy_gazette','document');
+      if(rest==='SearchResults-el/SearchResults-el'&&cmd(['OpenForm','q','p','w','t','s','L','e','i'])&&q.has('OpenForm')&&digits(q.get('p'),1,10000)&&(!q.has('L')||['G','E'].includes(q.get('L'))))return result('cy_gazette','search');
+      if(/^(dmlgaz_app_gr|dmlgaz_app_en|dmlgaz_appsw_gr|dmlgaz_NEW_gr|dmlprevious_Archive_gr|dmlprevious_Archive_en|dmlgazette_archive_gr|officialgazette-el|officialgazette-en)\/\1$/i.test(rest)&&cmd(['OpenDocument','OpenForm','OpenView','Start','Count','Expand','Seq','cp','app'])&&['Start','Count','Expand','Seq','cp','app'].every(k=>!q.has(k)||digits(q.get(k),0,k==='Count'?1000:100000)))return result('cy_gazette','listing');
+      return null;
+    }
+    if(host==='www.supremecourt.gov.cy'||host==='www.supremeconstitutionalcourt.gov.cy'){
+      const sc=host==='www.supremecourt.gov.cy',base=sc?'/judicial/sc.nsf':'/judicial/sc/scc.nsf',kind=sc?'cy_supreme':'cy_constitutional',low=p.toLowerCase();
+      if(sc&&p==='/'&&!u.search)return result(kind,'listing');
+      if(!low.startsWith(base+'/'))return null;
+      const rest=p.slice(base.length+1);
+      if(dominoPdf(rest,new RegExp('^(?:All/|0/)?'+unid+'/(?:\\$|%24)file/([^/]+)$','i')))return result(kind,'pdf');
+      if(new RegExp('^(?:All|'+unid+')/'+unid+'$','i').test(rest)&&cmd(['OpenDocument','opendocument'])&&keys.length===1)return result(kind,'document');
+      if(/^(?:home_en|services05_el)\/$/i.test(rest)&&!u.search&&!sc)return result(kind,'listing');
+      if(/^(home_el|home_en|home|DMLprint(?:s|[234]|[56][a-z])_gr|DMLnews_gr|DMLpress_gr|DMLarticles_gr|DMLDcourt_gr|DMLECJudges_gr|DMLEcourt_gr|dmllinks_gr|services\d{2}_el)\/\1$/i.test(rest)&&cmd(['OpenDocument','opendocument','OpenForm','openform','Openform','Start','Count','Expand','ExpandSection'])&&['Start','Count','Expand'].every(k=>!q.has(k)||digits(q.get(k),0,k==='Count'?1000:100000))&&(!q.has('ExpandSection')||/^\d{1,5}(?:,\d{1,5}){0,10}$/.test(q.get('ExpandSection'))))return result(kind,'listing');
+      return null;
+    }
+    if(host==='www.nicosia.org.cy'){
+      if(p==='/'&&!u.search)return result('cy_municipal','listing');
+      if(p==='/CMSPages/GetFile.aspx'&&safeQuery(u,['guid'])&&keys.length===1&&new RegExp('^'+uuid+'$','i').test(q.get('guid')||''))return result('cy_municipal','attachment');
+      if(!u.search&&/^\/el-GR\/(?:council\/(?:decisions\/(?:minutes\/(?:\d{4}\/)?|agenda\/|regulations\/|tenders-decisions\/)?|committees\/)|informations\/documents\/|news\/announcements\/\d{4}\/\d{1,8}\/)$/i.test(p))return result('cy_municipal','listing');
+      return null;
+    }
+    if(CYLAW.includes(host)){
+      if(p==='/cgi-bin/sinocgi.pl'&&safeQuery(u,['searchoption','query','directories','hitsnom','nexthit'])&&keys.length===5&&digits(q.get('searchoption'),1,6)&&digits(q.get('directories'),2,23)&&digits(q.get('hitsnom'),1,100)&&digits(q.get('nexthit'),1,100000)&&q.get('query'))return result('cylaw','search');
+      if(!u.search&&(/^\/(?:nomoi\/(?:indexes\/(?:syntagma\.html)?|enop\/(?:ind\/(?:\d+(?:_\d+){1,2}|syntagma)\/(?:section-[a-z0-9-]{10,180}\.html)?)?)?|apofaseised)?$/i.test(p)))return result('cylaw','document_unverified');
+    }
+    return null;
+  }
+  function failure(code,status=502,upstream=null){return Object.assign(new Error(code),{status,upstream});}
+  function request(t){return new Promise((resolve,reject)=>{
+    const headers={'User-Agent':'BLG-public-source-relay/1.0','Accept':t.type==='pdf'?'application/pdf':t.type==='search'&&t.kind==='mt'?'application/json':'text/html, application/pdf, */*','Accept-Encoding':'identity'};
+    if(t.method==='POST'){headers['Content-Type']=t.contentType;headers['Content-Length']=Buffer.byteLength(t.payload);headers.Origin=t.u.origin;headers.Referer=t.u.origin+mtBase+(t.type==='search'?'/Search':'');if(t.type==='search')headers['X-Requested-With']='XMLHttpRequest';}
+    const req=https.request(t.u,{method:t.method,headers},res=>{let size=0;const chunks=[];res.on('data',c=>{size+=c.length;if(size>MAX_SOURCE_BYTES)res.destroy(new Error('SOURCE_TOO_LARGE'));else chunks.push(c);});res.on('aborted',()=>reject(failure('SOURCE_ABORTED')));res.on('error',reject);res.on('end',()=>{try{let body=Buffer.concat(chunks);const enc=res.headers['content-encoding'];if(enc&&enc!=='identity'){const z=require('node:zlib'),opt={maxOutputLength:MAX_SOURCE_BYTES};body=enc==='gzip'?z.gunzipSync(body,opt):enc==='br'?z.brotliDecompressSync(body,opt):enc==='deflate'?z.inflateSync(body,opt):null;if(!body)throw failure('SOURCE_ENCODING_UNSUPPORTED');}resolve({status:res.statusCode,headers:res.headers,body});}catch(e){reject(e);}});});
+    const timer=setTimeout(()=>req.destroy(failure('SOURCE_TIMEOUT')),22000);req.on('close',()=>clearTimeout(timer));req.on('error',reject);req.end(t.method==='POST'?t.payload:undefined);
+  });}
+  const isPdf=b=>Buffer.isBuffer(b)&&b.subarray(0,5).toString('ascii')==='%PDF-';
+  function pdfPages(bytes){return new Promise(resolve=>{
+    const {spawn}=require('node:child_process');let child;try{child=spawn('pdftotext',['-enc','UTF-8','-','-'],{stdio:['pipe','pipe','ignore'],shell:false});}catch{return resolve(null);}
+    let done=false,size=0;const chunks=[];const timer=setTimeout(()=>{child.kill();finish(null);},10000);
+    function finish(v){if(done)return;done=true;clearTimeout(timer);resolve(v);}
+    child.on('error',()=>finish(null));child.stdin.on('error',()=>{});child.stdout.on('data',b=>{size+=b.length;if(size>MAX_PDF_TEXT){child.kill();finish(null);}else chunks.push(b);});
+    child.on('close',code=>{if(code!==0)return finish(null);const parts=Buffer.concat(chunks).toString('utf8').split('\f');if(parts[parts.length-1]==='')parts.pop();if(!parts.some(p=>p.trim()))return finish(null);finish(parts.map((text,i)=>({pdf_page:i+1,text})));});child.stdin.end(bytes);
+  });}
+  function record(k){if(!state.has(k))state.set(k,{busy:false,last:0,blocked:false,last_status:null,last_checked_at:null,last_result:null});return state.get(k);}
+  function access(t){return t.kind==='mt'?flags.mt:t.kind==='cylaw'?flags.cylaw:true;}
+  async function fetchLimited(t,send=request){
+    if(!access(t))throw failure('SOURCE_ACCESS_REVIEW_REQUIRED',503);
+    const s=record(t.kind);if(s.blocked)throw failure('SOURCE_ACCESS_LIMITED_OPERATOR_REVIEW',403);if(s.busy)throw failure('SOURCE_BUSY',429);
+    s.busy=true;try{
+      const wait=1000-(Date.now()-s.last);if(wait>0)await new Promise(r=>setTimeout(r,wait));s.last=Date.now();
+      const x=await send(t);s.last_checked_at=new Date().toISOString();s.last_status=x.status;
+      const h=x.headers||{},head=x.body.toString('utf8',0,Math.min(x.body.length,12000));
+      if([401,403,429].includes(x.status)||h['cf-mitigated']==='challenge'||(!isPdf(x.body)&&/<title>\s*(?:Access Denied|Forbidden|Just a moment)|cf-chl-/i.test(head))){s.blocked=true;s.last_result='access_limited';throw failure('SOURCE_ACCESS_LIMITED',x.status===429?429:403,x.status);}
+      if(x.status>=300&&x.status<400){s.last_result='redirect_not_followed';throw failure('SOURCE_REDIRECT_NOT_FOLLOWED',502,x.status);}
+      if(x.status!==200){s.last_result='source_http_error';throw failure('SOURCE_HTTP_ERROR',502,x.status);}
+      if(t.type==='pdf'&&!isPdf(x.body)){s.last_result='pdf_signature_missing';throw failure('SOURCE_PDF_SIGNATURE_MISSING',502,x.status);}
+      if(t.kind==='mt'&&t.type==='search'){let j;try{j=JSON.parse(x.body.toString('utf8'));}catch{throw failure('SOURCE_SEARCH_JSON_INVALID',502,200);}if(!isObj(j)||!Array.isArray(j.data)||!Number.isFinite(j.iTotalRecords)||!Number.isFinite(j.iTotalDisplayRecords))throw failure('SOURCE_SEARCH_SHAPE_INVALID',502,200);}
+      s.last_result=isPdf(x.body)?'pdf_signature_verified':t.kind==='mt'&&t.type==='search'?'search_shape_verified':'http_200_content_unverified';return x;
+    }catch(e){s.last_checked_at=new Date().toISOString();s.last_status=e.upstream??null;s.last_result=e.message||'source_transport_error';throw e;}finally{s.busy=false;}
+  }
+  function status(country){const kinds=country==='MT'?['mt']:['cy_gazette','cy_supreme','cy_constitutional','cy_municipal','cylaw'];return {build:BUILD,country,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN)>=32),sources:kinds.map(kind=>{const s=record(kind);return {kind,access_review_confirmed:kind==='mt'?flags.mt:kind==='cylaw'?flags.cylaw:null,blocked:s.blocked,last_status:s.last_status,last_checked_at:s.last_checked_at,last_result:s.last_result};}),note:'Read-only status. No upstream request triggered. HTTP 200 is not legal-text verification.'};}
+  async function handler(country,req,res,send=request){
+    if(req.method!=='POST')return json(res,405,{error:'METHOD_NOT_ALLOWED'});
+    if(!TOKEN||Buffer.byteLength(TOKEN)<32)return json(res,503,{error:'RELAY_NOT_CONFIGURED'});
+    if(!tokenMatches(req))return json(res,401,{error:'UNAUTHORIZED'});
+    let p;try{p=JSON.parse(await receiveBody(req));}catch{return json(res,400,{error:'INVALID_REQUEST'});}
+    if(!only(p,['url','method','payload','extract_pdf_text'])||p.extract_pdf_text!==undefined&&typeof p.extract_pdf_text!=='boolean'||p.method!==undefined&&!['GET','POST'].includes(p.method)||p.payload!=null&&typeof p.payload!=='string')return json(res,400,{error:'INVALID_REQUEST'});
+    const method=p.method||'GET',payload=p.payload||'';
+    if(Buffer.byteLength(payload)>8000)return json(res,400,{error:'PAYLOAD_TOO_LARGE'});
+    const t=target(country,p.url,method,payload);if(!t||p.extract_pdf_text&& !['pdf','attachment'].includes(t.type))return json(res,400,{error:'SOURCE_REQUEST_NOT_ALLOWED'});
+    try{
+      if(t.type==='search_form'){
+        const bootstrap=target('MT','https://'+MT+mtBase,'GET','');
+        const first=await fetchLimited(bootstrap,send);
+        const tag=first.body.toString('utf8').match(/<input\b[^>]*\bname=["']__RequestVerificationToken["'][^>]*>/i);
+        const token=tag&&tag[0].match(/\bvalue=["']([A-Za-z0-9_-]+)["']/i);
+        const form=mtMultipart(t.formPairs,token&&token[1]);t.payload=form.body;t.contentType=form.contentType;
+      }
+      const x=await fetchLimited(t,send);if(res.destroyed)return;
+      const sha=crypto.createHash('sha256').update(x.body).digest('hex'),pdf=isPdf(x.body),contentType=String(x.headers['content-type']||'application/octet-stream');
+      const h={'Content-Type':contentType,'Cache-Control':'no-store','X-BLG-Relay':BUILD,'X-BLG-Upstream-Status':String(x.status),'X-BLG-Source-SHA256':sha,'X-BLG-Source-Bytes':String(x.body.length),'X-BLG-PDF-Signature':pdf?'verified':'not_pdf'};
+      if(p.extract_pdf_text){if(!pdf)throw failure('SOURCE_PDF_SIGNATURE_MISSING',502,x.status);const pages=await pdfPages(x.body);if(pages)return json(res,200,{status:'ok',build:BUILD,source_url:t.u.href,upstream_status:x.status,source_sha256:sha,source_bytes:x.body.length,extraction:'pdftotext',page_count:pages.length,pages_with_text:pages.filter(p=>p.text.trim()).length,verbatim_verified:false,pages});h['X-BLG-PDF-Warning']='TEXT_EXTRACTION_UNAVAILABLE_OR_LIMIT; original PDF returned';}
+      // Do not forward upstream cookies, redirects or credential-bearing headers.
+      res.writeHead(200,h);res.end(x.body);
+    }catch(e){return json(res,e.status||502,{error:/^[A-Z0-9_]+$/.test(e.message||'')?e.message:'SOURCE_TRANSPORT_ERROR',build:BUILD,upstream_status:e.upstream??null});}
+  }
+  return {handler,status,target,pdfPages,fetchLimited};
+})();
+
+// MT001/MT002 — exact ELI PDF transport, separate from eCourts and existing relays.
+const mtLawRelay=(()=>{
+  const BUILD='mt-laws-v1.0.0', MAX_TEXT=8*1024*1024, MAX_DEST=4*1024*1024;
+  let busy=false,blocked=false,last=0;
+  function target(raw){if(typeof raw!=='string'||raw.length>500)return null;let u;try{u=new URL(raw);}catch{return null;}if(u.protocol!=='https:'||u.hostname!=='legislation.mt'||u.username||u.password||u.port||u.search||u.hash)return null;return /^\/eli\/(?:const|slra|cap\/\d+|sl\/(?:\d+(?:\.\d+)?|const\.\d+)|(?:act|ln)\/\d{4}\/\d+|lcbl\/\d+\/\d{4}\/\d+)(?:\/\d{8})?\/(?:eng|mlt)\/pdf$/.test(u.pathname)?u:null;}
+  function utility(program,args,bytes,cap){return new Promise((resolve,reject)=>{let child;try{child=require('node:child_process').spawn(program,args,{stdio:['pipe','pipe','ignore'],shell:false});}catch(e){reject(new Error('PDF_UTILITY_UNAVAILABLE'));return;}let size=0,chunks=[],done=false;const timer=setTimeout(()=>{child.kill();finish(new Error('PDF_UTILITY_TIMEOUT'));},18000);function finish(err,value){if(done)return;done=true;clearTimeout(timer);err?reject(err):resolve(value);}child.on('error',()=>finish(new Error('PDF_UTILITY_UNAVAILABLE')));child.stdin.on('error',()=>{});child.stdout.on('data',b=>{size+=b.length;if(size>cap){child.kill();finish(new Error('PDF_OUTPUT_LIMIT'));}else chunks.push(b);});child.on('close',code=>finish(code===0?null:new Error('PDF_UTILITY_FAILED'),Buffer.concat(chunks).toString('utf8')));child.stdin.end(bytes);});}
+  async function extract(bytes){if(bytes.subarray(0,5).toString('ascii')!=='%PDF-')throw new Error('SOURCE_PDF_SIGNATURE_MISSING');const [text,dest,info]=await Promise.all([utility('pdftotext',['-layout','-enc','UTF-8','-','-'],bytes,MAX_TEXT),utility('pdfinfo',['-dests','-'],bytes,MAX_DEST).catch(()=>null),utility('pdfinfo',['-'],bytes,65536)]);let parts=text.split('\f');if(parts[parts.length-1]==='')parts.pop();const n=Number((info.match(/^Pages:\s+(\d+)/m)||[])[1]);if(!Number.isInteger(n)||n!==parts.length||!parts.some(x=>x.trim()))throw new Error('PDF_PAGE_TEXT_UNVERIFIED');let destinations=[];if(dest!==null)for(const line of dest.split('\n')){let m=/^\s*(\d+)\s+\[[^\]]+\]\s+"([^"\r\n]+)"\s*$/.exec(line);if(m&&Number(m[1])>=1&&Number(m[1])<=n)destinations.push({native_id:m[2],pdf_page:Number(m[1])});}return {extraction:'pdftotext-layout',page_count:n,pages_with_text:parts.filter(x=>x.trim()).length,pages:parts.map((text,i)=>({pdf_page:i+1,text})),native_destinations:destinations,native_destinations_complete:dest!==null&&dest.split('\n').filter(l=>/^\s*\d+\s+\[/.test(l)).length===destinations.length,verbatim_verified:false};}
+  async function handler(req,res){if(req.method!=='POST')return json(res,405,{error:'METHOD_NOT_ALLOWED'});if(!TOKEN||Buffer.byteLength(TOKEN)<32)return json(res,503,{error:'RELAY_NOT_CONFIGURED'});if(!tokenMatches(req))return json(res,401,{error:'UNAUTHORIZED'});let p;try{p=JSON.parse(await receiveBody(req));}catch{return json(res,400,{error:'INVALID_REQUEST'});}if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).some(k=>!['url','method','extract_pdf_text'].includes(k))||p.method!=='GET'||p.extract_pdf_text!==true)return json(res,400,{error:'INVALID_REQUEST'});const u=target(p.url);if(!u)return json(res,400,{error:'SOURCE_REQUEST_NOT_ALLOWED'});if(blocked)return json(res,403,{error:'SOURCE_ACCESS_LIMITED_OPERATOR_REVIEW'});if(busy)return json(res,429,{error:'SOURCE_BUSY'});busy=true;try{const wait=1000-(Date.now()-last);if(wait>0)await new Promise(r=>setTimeout(r,wait));last=Date.now();const x=await requestOfficial(u,'GET',{'User-Agent':'BLG-MT-public-source/1.0',Accept:'application/pdf','Accept-Encoding':'identity'},'');if([401,403,429].includes(x.status)||x.headers['cf-mitigated']==='challenge'){blocked=true;return json(res,x.status===429?429:403,{error:'SOURCE_ACCESS_LIMITED',upstream_status:x.status});}if(x.status!==200)return json(res,502,{error:'SOURCE_HTTP_ERROR',upstream_status:x.status});if(x.body.subarray(0,5).toString('ascii')!=='%PDF-'){if(/cf-chl-|Attention Required|Just a moment/i.test(x.body.toString('utf8',0,12000)))blocked=true;return json(res,502,{error:'SOURCE_PDF_SIGNATURE_MISSING',upstream_status:200});}const result=await extract(x.body);return json(res,200,{status:'ok',build:BUILD,source_url:u.href,upstream_status:200,source_sha256:crypto.createHash('sha256').update(x.body).digest('hex'),source_bytes:x.body.length,...result});}catch(e){return json(res,502,{error:/^[A-Z0-9_]+$/.test(e.message||'')?e.message:'SOURCE_TRANSPORT_ERROR'});}finally{busy=false;}}
+  return {handler,target,extract};
+})();
+
 const server=http.createServer((req,res)=>{
+  if(req.url==='/api/mt-laws') {void mtLawRelay.handler(req,res);return;}
+  if(req.url==='/api/mt-courts') {void mtcyRelay.handler('MT',req,res);return;}
+  if(req.url==='/api/cy-sources') {void mtcyRelay.handler('CY',req,res);return;}
+  if(req.method==='GET'&&req.url==='/malta')return json(res,200,mtcyRelay.status('MT'));
+  if(req.method==='GET'&&req.url==='/cyprus')return json(res,200,mtcyRelay.status('CY'));
   if(req.url==='/api/lt-seimas') {void ltRelay.handler(req,res);return;}
   if(req.method==='GET'&&req.url.split('?')[0]==='/lithuania')return json(res,200,ltDiagnostics.report);
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
