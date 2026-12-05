@@ -953,11 +953,12 @@ const mtLawRelay=(()=>{
 })();
 
 const server=http.createServer((req,res)=>{
+  const diagnosticPath=String(req.url||'').split('?')[0].replace(/\/$/,'');
   if(req.url==='/api/mt-laws') {void mtLawRelay.handler(req,res);return;}
   if(req.url==='/api/mt-courts') {void mtcyRelay.handler('MT',req,res);return;}
   if(req.url==='/api/cy-sources') {void mtcyRelay.handler('CY',req,res);return;}
-  if(req.method==='GET'&&req.url==='/malta')return json(res,200,mtcyRelay.status('MT'));
-  if(req.method==='GET'&&req.url==='/cyprus')return json(res,200,mtcyRelay.status('CY'));
+  if(req.method==='GET'&&diagnosticPath==='/malta')return json(res,200,mtcyRelay.status('MT'));
+  if(req.method==='GET'&&diagnosticPath==='/cyprus')return json(res,200,mtcyRelay.status('CY'));
   if(req.url==='/api/lt-seimas') {void ltRelay.handler(req,res);return;}
   if(req.method==='GET'&&req.url.split('?')[0]==='/lithuania')return json(res,200,ltDiagnostics.report);
   if(req.url==='/api/hr-courts') {void hrCourtsRelay(req,res);return;}
@@ -967,7 +968,7 @@ const server=http.createServer((req,res)=>{
   if(req.url==='/netherlands')return json(res,200,{...nlReport,web_search_blocked:nlWebBlocked,relay_configured:Boolean(TOKEN&&Buffer.byteLength(TOKEN,'utf8')>=32)});
   if(req.url==='/api/bg-courts') {void bgCourtsRelay(req,res);return;}
   if(req.url==='/api/nssr') {void relay(req,res);return;}
-  if(req.url==='/health')return json(res,200,{status:'ok',relay_configured:Boolean(TOKEN && Buffer.byteLength(TOKEN,'utf8')>=32)});
+  if(diagnosticPath==='/health')return json(res,200,{status:'ok',relay_configured:Boolean(TOKEN && Buffer.byteLength(TOKEN,'utf8')>=32)});
   if(req.url==='/bremen')return json(res,200,{
     title:'Bremen (HB) official-source connectivity test',
     note:'A HTTP 200 response confirms connectivity only, not successful legal-text extraction.',
